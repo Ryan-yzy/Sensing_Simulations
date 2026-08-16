@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zte-ran4-isac-sim"
+version = "0.1.0"
+description = "Proposal-aligned baseline for ZTE R4-2611910 ISAC coexistence simulations"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+  "numpy>=1.19",
+  "scipy>=1.5",
+  "matplotlib>=3.3",
+  "PyYAML>=5.4",
+  "openpyxl>=3.0",
+]
+
+[project.scripts]
+zte-isac-sim = "zte_isac_sim.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
