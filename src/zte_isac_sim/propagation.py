@@ -1,13 +1,28 @@
-"""UMa-AV propagation and coupling-loss models used by R4-2611910."""
+"""R4 reference propagation and tracking-stage spatial response models."""
 
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-from .config import AntennaConfig, SimulationConfig
+from .config import (
+    AntennaConfig,
+    SimulationConfig,
+    TrackingArrayConfig,
+    TrackingSimulationConfig,
+)
 
 
 SPEED_OF_LIGHT_MPS = 299792458.0
+
+
+@dataclass(frozen=True)
+class TrackedPointTarget:
+    range_m: float
+    radial_velocity_mps: float
+    azimuth_deg: float
+    elevation_deg: float
+    complex_amplitude: complex = 1.0 + 0.0j
 
 
 def _as_float_array(value):
@@ -174,6 +189,8 @@ def antenna_gain_components(
     sector_azimuth_deg,
     antenna: AntennaConfig,
     steering_mode: str,
+    steering_azimuth_deg=None,
+    steering_elevation_deg=None,
 ) -> Dict[str, np.ndarray]:
     """Return element, subarray, array and total gain toward a target."""
 
@@ -198,8 +215,23 @@ def antenna_gain_components(
         subarray_steering_el = np.deg2rad(
             -antenna.mechanical_downtilt_deg - antenna.subarray_downtilt_deg
         ) * np.ones_like(el)
+    elif steering_mode == "fixed_tracking":
+        if steering_azimuth_deg is None or steering_elevation_deg is None:
+            raise ValueError("fixed tracking steering angles are required")
+        steering_azimuth = _as_float_array(steering_azimuth_deg)
+        steering_elevation = _as_float_array(steering_elevation_deg)
+        steering_azimuth, steering_elevation = np.broadcast_arrays(
+            steering_azimuth, steering_elevation
+        )
+        steering_azimuth = np.broadcast_to(steering_azimuth, az.shape)
+        steering_elevation = np.broadcast_to(steering_elevation, el.shape)
+        steering_az = np.deg2rad(wrap_angle_deg(steering_azimuth - sector))
+        steering_el = np.deg2rad(steering_elevation)
+        subarray_steering_el = steering_el
     else:
-        raise ValueError("steering_mode must be 'boresight' or 'ideal_target'")
+        raise ValueError(
+            "steering_mode must be 'boresight', 'ideal_target', or 'fixed_tracking'"
+        )
 
     horizontal_attenuation = np.minimum(
         12.0 * (horizontal_offset / antenna.horizontal_hpbw_deg) ** 2,
@@ -240,6 +272,125 @@ def antenna_gain_components(
         "subarray_db": subarray_gain,
         "array_db": array_gain,
         "total_dbi": element_gain + subarray_gain + array_gain,
+    }
+
+
+def array_steering_vector(
+    azimuth_deg: float,
+    elevation_deg: float,
+    array: TrackingArrayConfig,
+) -> np.ndarray:
+    """Return the unnormalised row-major tracking-array response."""
+
+    if not np.isfinite(azimuth_deg) or not np.isfinite(elevation_deg):
+        raise ValueError("array steering angles must be finite")
+    if min(
+        array.rows,
+        array.cols,
+        array.spacing_horizontal_lambda,
+        array.spacing_vertical_lambda,
+    ) <= 0:
+        raise ValueError("array dimensions and spacings must be positive")
+    if array.rows * array.cols != array.rx_ports:
+        raise ValueError("array dimensions do not match receive ports")
+    azimuth_rad = np.deg2rad(azimuth_deg)
+    elevation_rad = np.deg2rad(elevation_deg)
+    direction_u = np.cos(elevation_rad) * np.sin(azimuth_rad)
+    direction_v = np.sin(elevation_rad)
+    row = np.arange(array.rows, dtype=float)[:, None]
+    column = np.arange(array.cols, dtype=float)[None, :]
+    phase = 2.0 * np.pi * (
+        column * array.spacing_horizontal_lambda * direction_u
+        + row * array.spacing_vertical_lambda * direction_v
+    )
+    return np.exp(1j * phase).reshape(-1)
+
+
+def tracking_beam_weights(
+    azimuth_deg: float,
+    elevation_deg: float,
+    array: TrackingArrayConfig,
+) -> np.ndarray:
+    """Return unit-norm fixed receive/transmit tracking weights."""
+
+    response = array_steering_vector(azimuth_deg, elevation_deg, array)
+    norm = np.linalg.norm(response)
+    if not np.isfinite(norm) or norm <= 0.0:
+        raise ValueError("tracking array response has invalid norm")
+    return response / norm
+
+
+def array_relative_gain(
+    target_azimuth_deg: float,
+    target_elevation_deg: float,
+    steering_azimuth_deg: float,
+    steering_elevation_deg: float,
+    array: TrackingArrayConfig,
+) -> float:
+    """Return array power gain relative to the fixed beam centre."""
+
+    weights = tracking_beam_weights(
+        steering_azimuth_deg, steering_elevation_deg, array
+    )
+    target_response = array_steering_vector(
+        target_azimuth_deg, target_elevation_deg, array
+    )
+    gain = abs(np.vdot(weights, target_response)) ** 2 / float(array.rx_ports)
+    return float(np.clip(gain, 0.0, 1.0))
+
+
+def sample_tracked_target_direction(
+    config: TrackingSimulationConfig,
+    rng: np.random.RandomState,
+) -> Dict[str, float]:
+    """Sample a target direction inside the local tracking-beam main lobe."""
+
+    beam = config.tracking_beam
+    if beam.target_direction_mode == "beam_center":
+        azimuth_deg = beam.azimuth_deg
+        elevation_deg = beam.elevation_deg
+    elif beam.target_direction_mode == "fixed_offset":
+        azimuth_deg = beam.azimuth_deg + beam.fixed_offset_azimuth_deg
+        elevation_deg = beam.elevation_deg + beam.fixed_offset_elevation_deg
+    elif beam.target_direction_mode == "uniform_in_beam":
+        # The bounded local search excludes remote grating lobes caused by the
+        # 2.1-lambda vertical port spacing. Those lobes are outside the current
+        # tracker prior and remain a diagnostic, not an acquisition search.
+        for _ in range(20000):
+            azimuth_deg = beam.azimuth_deg + rng.uniform(-15.0, 15.0)
+            elevation_deg = beam.elevation_deg + rng.uniform(-15.0, 15.0)
+            gain = array_relative_gain(
+                azimuth_deg,
+                elevation_deg,
+                beam.azimuth_deg,
+                beam.elevation_deg,
+                config.array,
+            )
+            gain_db = 10.0 * np.log10(max(gain, 1e-15))
+            if gain_db >= beam.minimum_tx_relative_gain_db:
+                break
+        else:
+            raise RuntimeError("unable to sample a target inside the tracking beam")
+    else:
+        raise ValueError("unsupported target direction mode")
+
+    gain = array_relative_gain(
+        azimuth_deg,
+        elevation_deg,
+        beam.azimuth_deg,
+        beam.elevation_deg,
+        config.array,
+    )
+    gain_db = 10.0 * np.log10(max(gain, 1e-15))
+    if gain_db < beam.minimum_tx_relative_gain_db - 1e-12:
+        raise ValueError("target direction is outside the configured tracking beam")
+    return {
+        "azimuth_deg": float(azimuth_deg),
+        "elevation_deg": float(elevation_deg),
+        "azimuth_offset_deg": float(azimuth_deg - beam.azimuth_deg),
+        "elevation_offset_deg": float(elevation_deg - beam.elevation_deg),
+        "tx_relative_gain": float(gain),
+        "tx_relative_gain_db": float(gain_db),
     }
 
 

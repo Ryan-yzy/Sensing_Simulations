@@ -8,6 +8,7 @@ from zte_isac_sim.waveform import (
     noise_variances,
     occupied_subcarrier_indices,
     simulate_echo,
+    waveform_timing_metadata,
 )
 
 
@@ -48,7 +49,7 @@ def test_echo_is_deterministic_and_has_expected_shape(small_waveform):
         spacing_vertical_lambda=0.5,
         azimuth_deg=20.0,
         elevation_deg=10.0,
-        snr_db=30.0,
+        snr_db_per_port_at_beam_center=30.0,
         seed=9,
     )
     first = simulate_echo(grid, **kwargs)
@@ -58,15 +59,18 @@ def test_echo_is_deterministic_and_has_expected_shape(small_waveform):
     assert np.array_equal(first, second)
 
 
-def test_aci_degradation_adds_the_requested_noise_power():
-    variances = noise_variances(snr_db=10.0, aci_degradation_db=6.0)
-    assert variances["thermal"] == pytest.approx(0.1)
+def test_extra_noise_degradation_adds_the_requested_noise_power():
+    variances = noise_variances(
+        snr_db_per_port_at_beam_center=10.0,
+        extra_noise_degradation_db=6.0,
+    )
+    assert variances["base"] == pytest.approx(0.1)
     assert variances["total"] == pytest.approx(0.1 * 10.0 ** 0.6)
-    assert variances["aci"] == pytest.approx(
-        variances["total"] - variances["thermal"]
+    assert variances["extra"] == pytest.approx(
+        variances["total"] - variances["base"]
     )
     with pytest.raises(ValueError, match="SNR"):
-        noise_variances(snr_db=-np.inf)
+        noise_variances(snr_db_per_port_at_beam_center=-np.inf)
 
 
 def test_sync_error_is_added_to_bistatic_delay(small_waveform):
@@ -85,7 +89,7 @@ def test_sync_error_is_added_to_bistatic_delay(small_waveform):
         spacing_vertical_lambda=0.5,
         azimuth_deg=0.0,
         elevation_deg=0.0,
-        snr_db=np.inf,
+        snr_db_per_port_at_beam_center=np.inf,
         seed=2,
         bistatic_total_path_m=total_path_m,
         sync_error_s=sync_error_s,
@@ -100,3 +104,83 @@ def test_sync_error_is_added_to_bistatic_delay(small_waveform):
         * (total_path_m / SPEED_OF_LIGHT_MPS + sync_error_s)
     )
     assert np.allclose(channel[0], expected, atol=2e-6)
+
+
+def test_echo_rejects_delay_equal_to_or_greater_than_cp(small_waveform):
+    grid = make_known_grid(small_waveform, seed=1)
+    boundary_range = SPEED_OF_LIGHT_MPS * small_waveform.cp_duration_s / 2.0
+    common = dict(
+        known_grid=grid,
+        waveform=small_waveform,
+        carrier_hz=6.4e9,
+        radial_velocity_mps=0.0,
+        array_rows=1,
+        array_cols=1,
+        spacing_horizontal_lambda=0.5,
+        spacing_vertical_lambda=0.5,
+        azimuth_deg=0.0,
+        elevation_deg=0.0,
+        snr_db_per_port_at_beam_center=np.inf,
+        seed=2,
+    )
+    with pytest.raises(ValueError, match="target delay exceeds the CP"):
+        simulate_echo(range_m=boundary_range, **common)
+    with pytest.raises(ValueError, match="target delay exceeds the CP"):
+        simulate_echo(range_m=boundary_range + 1.0, **common)
+
+
+def test_transmit_relative_gain_scales_echo_power(small_waveform):
+    grid = make_known_grid(small_waveform, seed=3)
+    common = dict(
+        known_grid=grid,
+        waveform=small_waveform,
+        carrier_hz=6.4e9,
+        range_m=10.0,
+        radial_velocity_mps=0.0,
+        array_rows=1,
+        array_cols=1,
+        spacing_horizontal_lambda=0.5,
+        spacing_vertical_lambda=0.5,
+        azimuth_deg=0.0,
+        elevation_deg=0.0,
+        snr_db_per_port_at_beam_center=np.inf,
+        seed=4,
+    )
+    center = simulate_echo(tx_relative_gain=1.0, **common)
+    offset = simulate_echo(tx_relative_gain=0.25, **common)
+    assert np.mean(np.abs(offset) ** 2) == pytest.approx(
+        0.25 * np.mean(np.abs(center) ** 2), rel=1e-6
+    )
+
+
+def test_high_normalized_doppler_warns_and_timing_metadata_is_explicit(
+    small_waveform,
+):
+    grid = make_known_grid(small_waveform, seed=5)
+    high_doppler_hz = 0.2 * small_waveform.scs_hz
+    with pytest.warns(RuntimeWarning, match="intra_symbol_doppler_not_modelled"):
+        simulate_echo(
+            grid,
+            waveform=small_waveform,
+            carrier_hz=6.4e9,
+            range_m=10.0,
+            radial_velocity_mps=0.0,
+            array_rows=1,
+            array_cols=1,
+            spacing_horizontal_lambda=0.5,
+            spacing_vertical_lambda=0.5,
+            azimuth_deg=0.0,
+            elevation_deg=0.0,
+            snr_db_per_port_at_beam_center=np.inf,
+            seed=6,
+            doppler_hz=high_doppler_hz,
+        )
+    metadata = waveform_timing_metadata(
+        small_waveform,
+        carrier_hz=6.4e9,
+        radial_velocity_mps=0.0,
+        doppler_hz=high_doppler_hz,
+    )
+    assert len(metadata["symbol_times_s"]) == small_waveform.sensing_symbols
+    assert metadata["normalized_doppler"] == pytest.approx(0.2)
+    assert metadata["warnings"] == ["intra_symbol_doppler_not_modelled"]

@@ -3,10 +3,14 @@ import pytest
 
 from zte_isac_sim.propagation import (
     antenna_gain_components,
+    array_relative_gain,
+    array_steering_vector,
     coupling_loss_db,
     drop_uma_target_scenarios,
+    sample_tracked_target_direction,
     simulate_sls,
     target_channel_loss_db,
+    tracking_beam_weights,
     uma_av_los_probability,
     uma_av_pathloss_db,
 )
@@ -99,6 +103,29 @@ def test_ideal_steering_has_peak_array_gain(baseline_config):
     assert ideal["element_dbi"][0] == pytest.approx(boresight["element_dbi"][0])
 
 
+def test_fixed_tracking_gain_matches_ideal_when_beam_points_at_target(
+    baseline_config,
+):
+    ideal = antenna_gain_components(
+        np.array([70.0]),
+        np.array([25.0]),
+        np.array([30.0]),
+        baseline_config.antenna,
+        "ideal_target",
+    )
+    fixed = antenna_gain_components(
+        np.array([70.0]),
+        np.array([25.0]),
+        np.array([30.0]),
+        baseline_config.antenna,
+        "fixed_tracking",
+        steering_azimuth_deg=70.0,
+        steering_elevation_deg=25.0,
+    )
+    assert np.allclose(fixed["array_db"], ideal["array_db"])
+    assert np.allclose(fixed["total_dbi"], ideal["total_dbi"])
+
+
 def test_sls_is_seeded_and_finite(baseline_config):
     first = simulate_sls(baseline_config, count=128, seed=11)
     second = simulate_sls(baseline_config, count=128, seed=11)
@@ -107,4 +134,67 @@ def test_sls_is_seeded_and_finite(baseline_config):
     assert np.allclose(
         first["ideal_coupling_loss_db"],
         first["target_channel_loss_db"] - first["ideal_tx_gain_dbi"],
+    )
+
+
+def test_tracking_array_gain_is_unity_at_beam_center(tracking_config):
+    beam = tracking_config.tracking_beam
+    gain = array_relative_gain(
+        beam.azimuth_deg,
+        beam.elevation_deg,
+        beam.azimuth_deg,
+        beam.elevation_deg,
+        tracking_config.array,
+    )
+    assert gain == pytest.approx(1.0, abs=1e-12)
+
+
+def test_tracking_weights_are_unit_norm_and_center_gain_is_12_db(tracking_config):
+    beam = tracking_config.tracking_beam
+    weights = tracking_beam_weights(
+        beam.azimuth_deg, beam.elevation_deg, tracking_config.array
+    )
+    response = array_steering_vector(
+        beam.azimuth_deg, beam.elevation_deg, tracking_config.array
+    )
+    coherent_power_gain = abs(np.vdot(weights, response)) ** 2
+    assert np.vdot(weights, weights).real == pytest.approx(1.0, abs=1e-12)
+    assert 10.0 * np.log10(coherent_power_gain) == pytest.approx(12.0412, abs=1e-3)
+
+
+def test_offset_gain_matches_direct_array_factor(tracking_config):
+    beam = tracking_config.tracking_beam
+    target_azimuth = beam.azimuth_deg + 5.0
+    target_elevation = beam.elevation_deg + 1.0
+    weights = tracking_beam_weights(
+        beam.azimuth_deg, beam.elevation_deg, tracking_config.array
+    )
+    response = array_steering_vector(
+        target_azimuth, target_elevation, tracking_config.array
+    )
+    expected = abs(np.vdot(weights, response)) ** 2 / tracking_config.array.rx_ports
+    got = array_relative_gain(
+        target_azimuth,
+        target_elevation,
+        beam.azimuth_deg,
+        beam.elevation_deg,
+        tracking_config.array,
+    )
+    assert got == pytest.approx(expected, abs=1e-12)
+
+
+def test_uniform_in_beam_samples_are_seeded_and_meet_threshold(tracking_config):
+    first_rng = np.random.RandomState(17)
+    second_rng = np.random.RandomState(17)
+    first = [
+        sample_tracked_target_direction(tracking_config, first_rng)
+        for _ in range(100)
+    ]
+    second = [
+        sample_tracked_target_direction(tracking_config, second_rng)
+        for _ in range(100)
+    ]
+    assert first == second
+    assert min(sample["tx_relative_gain_db"] for sample in first) >= (
+        tracking_config.tracking_beam.minimum_tx_relative_gain_db - 1e-12
     )

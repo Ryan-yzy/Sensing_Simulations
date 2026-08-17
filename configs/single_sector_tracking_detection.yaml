@@ -1,0 +1,61 @@
+scenario:
+  carrier_hz: 6400000000.0
+  base_stations: 1
+  sectors: 1
+  targets: 1
+  phase: tracking
+
+array:
+  rows: 2
+  cols: 8
+  spacing_horizontal_lambda: 0.5
+  spacing_vertical_lambda: 2.1
+  rx_ports: 16
+
+tracking_beam:
+  azimuth_deg: 0.0
+  elevation_deg: 5.0
+  target_direction_mode: uniform_in_beam
+  minimum_tx_relative_gain_db: -3.0
+  receive_combining: fixed_tracking_beam
+  spatial_fft_diagnostic: true
+  fixed_offset_azimuth_deg: 0.0
+  fixed_offset_elevation_deg: 0.0
+
+target:
+  range_m: 150.0
+  radial_velocity_mps: 20.0
+
+waveform:
+  scs_hz: 30000.0
+  n_rbs: 273
+  fft_size: 4096
+  cp_samples: 384
+  sensing_symbols: 256
+  range_window: hann
+  doppler_window: hann
+
+noise:
+  snr_db_per_port_at_beam_center: 0.0
+  extra_noise_degradation_db: 0.0
+
+cfar:
+  pfa_cell: 1.0e-5
+  training_range: 8
+  training_doppler: 4
+  guard_range: 2
+  guard_doppler: 2
+
+matching:
+  range_gate_bins: 2
+  doppler_gate_bins: 2
+
+evaluation:
+  pd_target: 0.95
+  pf1_map_target: 0.05
+  report_pf2_map: true
+
+monte_carlo:
+  seed: 2611910
+  smoke_trials: 20
+  evaluation_trials: 1000
