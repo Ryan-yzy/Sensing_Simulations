@@ -1,4 +1,4 @@
-"""Command-line interface for single-target, multi-target, scan, and SNR runs."""
+"""Command-line interface for demos, scans, sweeps, and Monte Carlo runs."""
 
 from __future__ import annotations
 
@@ -9,7 +9,15 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from .config import default_config, make_target, validate_config
+from .config import (
+    PositionMonteCarloConfig,
+    SimConfig,
+    default_config,
+    make_target,
+    validate_config,
+    validate_position_monte_carlo_config,
+)
+from .monte_carlo import run_position_monte_carlo
 from .plotting import (
     print_scene_summary,
     save_demo_plots,
@@ -92,6 +100,43 @@ def execute_multi(output_dir: Path) -> dict[str, Any]:
     return {"result": result, "summary": summary, "artifacts": [*paths, summary_path]}
 
 
+def execute_position_monte_carlo(
+    output_dir: Path,
+    mc_cfg: PositionMonteCarloConfig,
+    *,
+    cfg: SimConfig | None = None,
+) -> dict[str, Any]:
+    """Run the random-position experiment and write its tabular artifacts."""
+
+    cfg = default_config() if cfg is None else cfg
+    validate_config(cfg)
+    validate_position_monte_carlo_config(mc_cfg)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = run_position_monte_carlo(cfg, mc_cfg)
+    artifact_paths: list[Path] = []
+
+    if mc_cfg.save_trial_rows:
+        trial_path = output_dir / "position_mc_trials.csv"
+        write_csv(trial_path, result["trials"])
+        artifact_paths.append(trial_path)
+
+    summary_path = output_dir / "position_mc_summary.json"
+    beam_path = output_dir / "pd_by_beam.csv"
+    range_path = output_dir / "pd_vs_range.csv"
+    offset_path = output_dir / "pd_vs_beam_offset.csv"
+    write_json(summary_path, result["summary"])
+    write_csv(beam_path, result["pd_by_beam"])
+    write_csv(range_path, result["pd_vs_range"])
+    write_csv(offset_path, result["pd_vs_beam_offset"])
+    artifact_paths.extend((summary_path, beam_path, range_path, offset_path))
+    print(
+        f"mc_position_trials={mc_cfg.n_trials} "
+        f"overall_pd={result['summary']['results']['overall_pd']:.6f}"
+    )
+    print(f"artifacts={output_dir.resolve()}")
+    return {"result": result, "artifacts": artifact_paths}
+
+
 def parse_snr_grid(value: str) -> list[float]:
     """Parse comma-separated reference input SNR values in dB."""
 
@@ -108,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("demo", "multi", "scan", "sweep", "all"),
+        choices=("demo", "multi", "scan", "sweep", "mc-position", "all"),
         default="all",
     )
     parser.add_argument(
@@ -123,6 +168,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma-separated per-element, per-occupied-RE reference input SNR values",
     )
     parser.add_argument("--sweep-trials", type=int, default=4)
+    parser.add_argument("--trials", type=int, default=1000)
+    parser.add_argument("--mc-seed", "--seed", dest="mc_seed", type=int, default=20260818)
+    parser.add_argument("--range-min", type=float, default=50.0)
+    parser.add_argument("--range-max", type=float, default=250.0)
+    parser.add_argument("--fixed-velocity", type=float, default=15.0)
+    parser.add_argument("--fixed-rcs-dbsm", type=float, default=-12.81)
+    parser.add_argument(
+        "--beam-selection-mode", choices=("uniform",), default="uniform"
+    )
+    parser.add_argument(
+        "--no-save-trial-rows",
+        action="store_true",
+        help="skip the per-trial CSV while retaining aggregate outputs",
+    )
     return parser
 
 
@@ -155,7 +214,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         write_csv(args.output_dir / "eight_beam_scan.csv", scan_rows(results))
         return 0
+    if args.command == "mc-position":
+        mc_cfg = PositionMonteCarloConfig(
+            n_trials=args.trials,
+            master_seed=args.mc_seed,
+            range_min_m=args.range_min,
+            range_max_m=args.range_max,
+            fixed_velocity_mps=args.fixed_velocity,
+            fixed_rcs_dbsm=args.fixed_rcs_dbsm,
+            beam_selection_mode=args.beam_selection_mode,
+            save_trial_rows=not args.no_save_trial_rows,
+        )
+        execute_position_monte_carlo(args.output_dir, mc_cfg, cfg=cfg)
+        return 0
     rows = run_snr_sweep(cfg, args.snr_grid_db, args.sweep_trials)
     write_csv(args.output_dir / "snr_sweep.csv", rows)
     return 0
-

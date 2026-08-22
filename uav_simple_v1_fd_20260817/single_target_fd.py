@@ -5,7 +5,13 @@ new code may import the focused ``uav_sensing_sim`` package directly.
 """
 
 from uav_sensing_sim import *  # noqa: F401,F403 - compatibility re-export
-from uav_sensing_sim.cli import build_parser, execute_all, execute_multi, main
+from uav_sensing_sim.cli import (
+    build_parser,
+    execute_all,
+    execute_multi,
+    execute_position_monte_carlo,
+    main,
+)
 
 
 if __name__ == "__main__":

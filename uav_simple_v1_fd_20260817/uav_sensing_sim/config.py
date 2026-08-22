@@ -74,6 +74,20 @@ class SimConfig:
 
 
 @dataclass(frozen=True)
+class PositionMonteCarloConfig:
+    """Controls for random-position, single-beam Monte Carlo experiments."""
+
+    n_trials: int = 1000  # Number of independent target-present trials.
+    master_seed: int = 20260818  # Root seed used to derive replayable trial seeds.
+    range_min_m: float = 50.0  # Lower bound of the uniform target-range distribution, metres.
+    range_max_m: float = 250.0  # Upper bound of the uniform target-range distribution, metres.
+    fixed_velocity_mps: float = 15.0  # Fixed approaching radial velocity, metres per second.
+    fixed_rcs_dbsm: float = -12.81  # Fixed target radar cross section, dBsm.
+    beam_selection_mode: str = "uniform"  # Equal-probability sampling over configured beams.
+    save_trial_rows: bool = True  # Whether the CLI writes position_mc_trials.csv.
+
+
+@dataclass(frozen=True)
 class Beam:
     """One independently processed horizontal/vertical transmit beam."""
 
@@ -182,6 +196,31 @@ def validate_config(cfg: SimConfig) -> None:
     }.items():
         if value not in {"hann", "rect"}:
             raise ValueError(f"{name} must be 'hann' or 'rect'")
+
+
+def validate_position_monte_carlo_config(mc_cfg: PositionMonteCarloConfig) -> None:
+    """Reject invalid random-position experiment controls."""
+
+    if not isinstance(mc_cfg.n_trials, int) or isinstance(mc_cfg.n_trials, bool):
+        raise ValueError("n_trials must be an integer")
+    if mc_cfg.n_trials < 1:
+        raise ValueError("n_trials must be positive")
+    if not isinstance(mc_cfg.master_seed, int) or isinstance(mc_cfg.master_seed, bool):
+        raise ValueError("master_seed must be a nonnegative integer")
+    if mc_cfg.master_seed < 0:
+        raise ValueError("master_seed must be a nonnegative integer")
+    if not math.isfinite(mc_cfg.range_min_m) or mc_cfg.range_min_m <= 0.0:
+        raise ValueError("range_min_m must be finite and positive")
+    if not math.isfinite(mc_cfg.range_max_m):
+        raise ValueError("range_max_m must be finite")
+    if mc_cfg.range_max_m <= mc_cfg.range_min_m:
+        raise ValueError("range_max_m must be greater than range_min_m")
+    if not math.isfinite(mc_cfg.fixed_velocity_mps):
+        raise ValueError("fixed_velocity_mps must be finite")
+    if not math.isfinite(mc_cfg.fixed_rcs_dbsm):
+        raise ValueError("fixed_rcs_dbsm must be finite")
+    if mc_cfg.beam_selection_mode != "uniform":
+        raise ValueError("beam_selection_mode must be 'uniform'")
 
 
 def derived_axes(cfg: SimConfig) -> dict[str, np.ndarray]:

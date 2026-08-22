@@ -1,6 +1,6 @@
-# UAV-Simple-v3 物理链路预算与二维测角仿真
+# UAV-Simple-v4 位置随机 Monte Carlo、物理链路预算与二维测角仿真
 
-本目录是依据《UAV-Simple-v1：频域单目标仿真实现指南》（2026-08-17）建立的独立实现，不修改仓库中原有的跟踪阶段仿真。当前 v3 在 v2 的模块化和多目标能力之上，已把默认回波强度改为物理链路预算，并加入真实俯仰测角。
+本目录是依据《UAV-Simple-v1：频域单目标仿真实现指南》（2026-08-17）建立的独立实现，不修改仓库中原有的跟踪阶段仿真。当前 v4 在 v3 的物理链路预算与二维测角能力之上，加入了仅目标位置随机变化的单波束 Monte Carlo 模式。
 
 实现范围：
 
@@ -12,7 +12,8 @@
 - 单目标或多个点目标、物理热噪声，以及保留给灵敏度扫描的可控 SNR 模式；
 - 每波束独立去调制、距离–多普勒处理、二维 CA-CFAR 和波束约束二维 Bartlett 测角；
 - 每个目标输出 `SNR_RE_ref`、`SNR_RE_beam`、`SNR_RD`、`SINR_RD` 和 `Gamma_CFAR`；
-- H0V0～H1V3 八波束顺序扫描，不跨波束相干积累。
+- H0V0～H1V3 八波束顺序扫描，不跨波束相干积累；
+- 目标位置 Monte Carlo：每个 trial 等概率选择一个 Beam，仅在该 Beam 内随机距离、方位角和俯仰角，并只运行一次单波束处理链。
 
 ## 模块结构
 
@@ -22,6 +23,7 @@ uav_sensing_sim/
   model.py        # 雷达方程、热噪声、QPSK、UPA响应和多目标频域回波
   processing.py   # 距离/多普勒、CA-CFAR、逐峰二维 Bartlett 测角
   simulation.py   # 场景、五级SNR诊断、关联、八波束扫描和灵敏度扫描
+  monte_carlo.py  # 随机 Beam/位置采样、单波束 trial、Pd/RMSE 分箱统计
   plotting.py     # 图、JSON/CSV 摘要和结构化打印
   cli.py          # 命令行入口
 single_target_fd.py  # 兼容旧命令和旧 import 的薄入口
@@ -61,6 +63,26 @@ python uav_simple_v1_fd_20260817/single_target_fd.py multi `
 python uav_simple_v1_fd_20260817/single_target_fd.py sweep `
   --snr-grid-db=-45,-42,-40,-38 --sweep-trials 4
 ```
+
+位置随机、单波束 Monte Carlo 使用 `mc-position`。每个 trial 只调用一次
+`run_one_beam_drop()`，不会运行 `run_eight_beam_scan()`：
+
+```powershell
+python uav_simple_v1_fd_20260817/single_target_fd.py mc-position `
+  --trials 1000 `
+  --mc-seed 20260818 `
+  --range-min 50 `
+  --range-max 250 `
+  --fixed-velocity 15 `
+  --fixed-rcs-dbsm -12.81 `
+  --output-dir uav_simple_v1_fd_20260817/outputs/mc_position
+```
+
+该命令生成 `position_mc_trials.csv`、`position_mc_summary.json`、
+`pd_by_beam.csv`、`pd_vs_range.csv` 和 `pd_vs_beam_offset.csv`。总体 `Pd`
+只统计同时通过距离与速度门限的正确检测；“有任意 CFAR 峰”另行记录，避免把虚警计入
+`Pd`。`normalized_beam_offset` 定义为方位、俯仰归一化偏移的较大值，0 表示波束中心，
+1 表示到达任一半功率边界。每行保存的 `trial_seed` 可直接用于重放该 trial 的随机序列。
 
 ## 默认物理量与边界
 

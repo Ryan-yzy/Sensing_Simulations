@@ -3,6 +3,7 @@
 from .config import (
     Beam,
     Detection,
+    PositionMonteCarloConfig,
     SimConfig,
     Target,
     beam_contains,
@@ -14,6 +15,14 @@ from .config import (
     propagate_target,
     slow_times_for_beam,
     validate_config,
+    validate_position_monte_carlo_config,
+)
+from .monte_carlo import (
+    build_position_trial_row,
+    run_position_monte_carlo,
+    sample_random_beam,
+    sample_target_position_in_beam,
+    summarize_position_monte_carlo,
 )
 from .model import (
     actual_re_snr_db,
@@ -74,6 +83,7 @@ from .simulation import (
     run_single_target_demo,
     run_snr_sweep,
 )
+from .cli import build_parser, execute_position_monte_carlo
 
 
 __all__ = [name for name in globals() if not name.startswith("_")]
