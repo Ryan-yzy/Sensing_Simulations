@@ -1,4 +1,4 @@
-"""System-level calibration and deterministic simulation result helpers."""
+"""Reference calibration and tracking-stage detection simulations."""
 
 import csv
 from pathlib import Path
@@ -6,17 +6,32 @@ from typing import Dict, Optional
 
 import numpy as np
 
-from .config import SimulationConfig
+from .config import SimulationConfig, TrackingSimulationConfig
 from .detection import (
+    beamform_channel_grid,
     ca_cfar_2d,
-    cell_pfa_from_map_pfa,
     cfar_available_cell_count,
     cluster_detection_peaks,
     construct_range_doppler,
+    estimate_channel_grid,
     estimate_spatial_angle,
+    range_doppler_port_values,
 )
-from .propagation import simulate_sls
-from .waveform import make_known_grid, simulate_echo, simulate_noise_grid
+from .propagation import (
+    SPEED_OF_LIGHT_MPS,
+    TrackedPointTarget,
+    array_relative_gain,
+    sample_tracked_target_direction,
+    simulate_sls,
+    tracking_beam_weights,
+)
+from .waveform import (
+    make_known_grid,
+    noise_variances,
+    simulate_echo,
+    simulate_noise_grid,
+    waveform_timing_metadata,
+)
 
 
 def empirical_cdf(values) -> Dict[str, object]:
@@ -87,7 +102,7 @@ def run_sls_calibration(
     count: Optional[int] = None,
     seed: Optional[int] = None,
 ) -> Dict[str, object]:
-    """Run the reproducible SLS calibration and its conservative checks."""
+    """Run the reproducible R4 reference calibration checks."""
 
     sample_count = config.monte_carlo.sls_drops if count is None else count
     random_seed = config.monte_carlo.seed if seed is None else seed
@@ -108,9 +123,7 @@ def run_sls_calibration(
     )
     simulated_median = float(np.median(samples["one_way_pathloss_db"]))
     median_error = simulated_median - reference["pathloss_median_db"]
-    ideal_coupling_median = float(
-        np.median(samples["ideal_coupling_loss_db"])
-    )
+    ideal_coupling_median = float(np.median(samples["ideal_coupling_loss_db"]))
     ideal_coupling_error = (
         ideal_coupling_median - reference["ideal_coupling_median_db"]
     )
@@ -146,53 +159,151 @@ def run_sls_calibration(
     }
 
 
-def _cartesian_from_spherical(range_m, azimuth_deg, elevation_deg):
-    azimuth = np.deg2rad(azimuth_deg)
-    elevation = np.deg2rad(elevation_deg)
-    return np.array(
-        [
-            range_m * np.cos(elevation) * np.cos(azimuth),
-            range_m * np.cos(elevation) * np.sin(azimuth),
-            range_m * np.sin(elevation),
-        ],
-        dtype=float,
+def _target_direction(
+    config: TrackingSimulationConfig,
+    rng: np.random.RandomState,
+    target_azimuth_deg: Optional[float],
+    target_elevation_deg: Optional[float],
+) -> Dict[str, float]:
+    if target_azimuth_deg is None and target_elevation_deg is None:
+        return sample_tracked_target_direction(config, rng)
+    if target_azimuth_deg is None or target_elevation_deg is None:
+        raise ValueError("target azimuth and elevation must be supplied together")
+    gain = array_relative_gain(
+        target_azimuth_deg,
+        target_elevation_deg,
+        config.tracking_beam.azimuth_deg,
+        config.tracking_beam.elevation_deg,
+        config.array,
     )
+    gain_db = 10.0 * np.log10(max(gain, 1e-15))
+    if gain_db < config.tracking_beam.minimum_tx_relative_gain_db - 1e-12:
+        raise ValueError("target direction is outside the configured tracking beam")
+    return {
+        "azimuth_deg": float(target_azimuth_deg),
+        "elevation_deg": float(target_elevation_deg),
+        "azimuth_offset_deg": float(
+            target_azimuth_deg - config.tracking_beam.azimuth_deg
+        ),
+        "elevation_offset_deg": float(
+            target_elevation_deg - config.tracking_beam.elevation_deg
+        ),
+        "tx_relative_gain": float(gain),
+        "tx_relative_gain_db": float(gain_db),
+    }
+
+
+def _gain_region(relative_gain_db: float) -> str:
+    if relative_gain_db >= -0.05:
+        return "beam_center"
+    if relative_gain_db >= -1.5:
+        return "beam_middle"
+    return "beam_edge"
+
+
+def _matching_clusters(
+    clusters,
+    truth_range_index: int,
+    truth_doppler_index: int,
+    config: TrackingSimulationConfig,
+):
+    matched = []
+    unmatched = []
+    for cluster in clusters:
+        inside = (
+            abs(cluster["range_index"] - truth_range_index)
+            <= config.matching.range_gate_bins
+            and abs(cluster["doppler_index"] - truth_doppler_index)
+            <= config.matching.doppler_gate_bins
+        )
+        (matched if inside else unmatched).append(cluster)
+    return matched, unmatched
 
 
 def run_snapshot(
-    config: SimulationConfig,
-    snr_db: float,
-    aci_degradation_db: float = 0.0,
-    range_m: float = 150.0,
-    radial_velocity_mps: float = 20.0,
-    azimuth_deg: float = 10.0,
-    elevation_deg: float = 5.0,
+    config: TrackingSimulationConfig,
+    snr_db_per_port_at_beam_center: Optional[float] = None,
+    extra_noise_degradation_db: Optional[float] = None,
+    range_m: Optional[float] = None,
+    radial_velocity_mps: Optional[float] = None,
+    target_azimuth_deg: Optional[float] = None,
+    target_elevation_deg: Optional[float] = None,
     seed: Optional[int] = None,
     return_arrays: bool = False,
 ) -> Dict[str, object]:
-    """Run one proposal-aligned PHY snapshot with a strict map-level P_F1."""
+    """Run one fixed-beam, single-target tracking-stage PHY snapshot."""
 
     random_seed = config.monte_carlo.seed if seed is None else seed
+    input_snr_db = (
+        config.noise.snr_db_per_port_at_beam_center
+        if snr_db_per_port_at_beam_center is None
+        else snr_db_per_port_at_beam_center
+    )
+    degradation_db = (
+        config.noise.extra_noise_degradation_db
+        if extra_noise_degradation_db is None
+        else extra_noise_degradation_db
+    )
+    target_range_m = config.target.range_m if range_m is None else range_m
+    target_velocity_mps = (
+        config.target.radial_velocity_mps
+        if radial_velocity_mps is None
+        else radial_velocity_mps
+    )
+    rng = np.random.RandomState(random_seed)
+    direction = _target_direction(
+        config, rng, target_azimuth_deg, target_elevation_deg
+    )
+    target = TrackedPointTarget(
+        range_m=float(target_range_m),
+        radial_velocity_mps=float(target_velocity_mps),
+        azimuth_deg=direction["azimuth_deg"],
+        elevation_deg=direction["elevation_deg"],
+    )
+    beam = config.tracking_beam
+    weights = tracking_beam_weights(
+        beam.azimuth_deg, beam.elevation_deg, config.array
+    )
+    rx_relative_gain = array_relative_gain(
+        target.azimuth_deg,
+        target.elevation_deg,
+        beam.azimuth_deg,
+        beam.elevation_deg,
+        config.array,
+    )
+    rx_relative_gain_db = 10.0 * np.log10(max(rx_relative_gain, 1e-15))
+    coherent_center_gain_db = 10.0 * np.log10(config.array.rx_ports)
+    effective_snr_db = (
+        input_snr_db
+        + coherent_center_gain_db
+        + direction["tx_relative_gain_db"]
+        + rx_relative_gain_db
+        - degradation_db
+    )
+
     grid = make_known_grid(config.waveform, random_seed)
     received = simulate_echo(
         grid,
         waveform=config.waveform,
         carrier_hz=config.scenario.carrier_hz,
-        range_m=range_m,
-        radial_velocity_mps=radial_velocity_mps,
-        array_rows=config.antenna.array_rows,
-        array_cols=config.antenna.array_cols,
-        spacing_horizontal_lambda=config.antenna.spacing_horizontal_lambda,
-        spacing_vertical_lambda=config.antenna.spacing_vertical_lambda,
-        azimuth_deg=azimuth_deg,
-        elevation_deg=elevation_deg,
-        snr_db=snr_db,
-        aci_degradation_db=aci_degradation_db,
+        range_m=target.range_m,
+        radial_velocity_mps=target.radial_velocity_mps,
+        array_rows=config.array.rows,
+        array_cols=config.array.cols,
+        spacing_horizontal_lambda=config.array.spacing_horizontal_lambda,
+        spacing_vertical_lambda=config.array.spacing_vertical_lambda,
+        azimuth_deg=target.azimuth_deg,
+        elevation_deg=target.elevation_deg,
+        snr_db_per_port_at_beam_center=input_snr_db,
+        extra_noise_degradation_db=degradation_db,
+        tx_relative_gain=direction["tx_relative_gain"],
+        complex_amplitude=target.complex_amplitude,
         seed=random_seed + 1,
-        sync_error_s=config.bistatic.sync_error_s,
     )
+    channel = estimate_channel_grid(received, grid)
+    beamformed_channel = beamform_channel_grid(channel, weights)
     rd = construct_range_doppler(
-        received, grid, config.waveform, config.scenario.carrier_hz
+        beamformed_channel, config.waveform, config.scenario.carrier_hz
     )
     available_cells = cfar_available_cell_count(
         rd["power"].shape,
@@ -201,109 +312,130 @@ def run_snapshot(
         config.cfar.guard_range,
         config.cfar.guard_doppler,
     )
-    cell_pfa = cell_pfa_from_map_pfa(config.cfar.pfa, available_cells)
     cfar = ca_cfar_2d(
         rd["power"],
-        pfa=cell_pfa,
+        pfa=config.cfar.pfa_cell,
         training_range=config.cfar.training_range,
         training_doppler=config.cfar.training_doppler,
         guard_range=config.cfar.guard_range,
         guard_doppler=config.cfar.guard_doppler,
-        looks=config.antenna.rx_ports,
     )
     clusters = cluster_detection_peaks(cfar["detections"], rd["power"])
-    truth_range_index = int(np.argmin(np.abs(rd["range_axis_m"] - range_m)))
-    truth_velocity_index = int(
-        np.argmin(np.abs(rd["velocity_axis_mps"] - radial_velocity_mps))
+    truth_range_index = int(np.argmin(np.abs(rd["range_axis_m"] - target.range_m)))
+    truth_doppler_index = int(
+        np.argmin(np.abs(rd["velocity_axis_mps"] - target.radial_velocity_mps))
     )
-    matched_clusters = [
-        cluster
-        for cluster in clusters
-        if abs(cluster["range_index"] - truth_range_index) <= 3
-        and abs(cluster["doppler_index"] - truth_velocity_index) <= 3
-    ]
+    matched_clusters, unmatched_clusters = _matching_clusters(
+        clusters, truth_range_index, truth_doppler_index, config
+    )
     detected = bool(matched_clusters)
-    selected = matched_clusters[0] if detected else (clusters[0] if clusters else None)
-    estimate = None
-    errors = None
-    angle = None
+    selected = matched_clusters[0] if detected else None
+    detection_peak = None
     if selected is not None:
-        doppler_index = selected["doppler_index"]
-        range_index = selected["range_index"]
-        port_values = rd["cube"][doppler_index, range_index, :]
-        angle = estimate_spatial_angle(
+        detection_peak = {
+            "range_index": int(selected["range_index"]),
+            "doppler_index": int(selected["doppler_index"]),
+            "range_m": float(rd["range_axis_m"][selected["range_index"]]),
+            "radial_velocity_mps": float(
+                rd["velocity_axis_mps"][selected["doppler_index"]]
+            ),
+            "power": float(selected["power"]),
+        }
+
+    timing = waveform_timing_metadata(
+        config.waveform,
+        config.scenario.carrier_hz,
+        target.radial_velocity_mps,
+    )
+    warnings_list = list(timing["warnings"])
+    if config.array.spacing_horizontal_lambda > 0.5:
+        warnings_list.append("horizontal_spatial_aliasing_diagnostic_only")
+    if config.array.spacing_vertical_lambda > 0.5:
+        warnings_list.append("vertical_spatial_aliasing_diagnostic_only")
+
+    spatial_diagnostic = None
+    if return_arrays and beam.spatial_fft_diagnostic and selected is not None:
+        port_values = range_doppler_port_values(
+            channel,
+            config.waveform,
+            selected["doppler_index"],
+            selected["range_index"],
+        )
+        spatial_diagnostic = estimate_spatial_angle(
             port_values,
-            array_rows=config.antenna.array_rows,
-            array_cols=config.antenna.array_cols,
-            spacing_horizontal_lambda=config.antenna.spacing_horizontal_lambda,
-            spacing_vertical_lambda=config.antenna.spacing_vertical_lambda,
+            array_rows=config.array.rows,
+            array_cols=config.array.cols,
+            spacing_horizontal_lambda=config.array.spacing_horizontal_lambda,
+            spacing_vertical_lambda=config.array.spacing_vertical_lambda,
             oversampling=32,
         )
-        estimate = {
-            "range_m": float(rd["range_axis_m"][range_index]),
-            "radial_velocity_mps": float(
-                rd["velocity_axis_mps"][doppler_index]
-            ),
-            "azimuth_deg": angle["azimuth_deg"],
-            "elevation_deg": angle["elevation_deg"],
-        }
-        truth_xyz = _cartesian_from_spherical(
-            range_m, azimuth_deg, elevation_deg
-        )
-        estimate_xyz = _cartesian_from_spherical(
-            estimate["range_m"],
-            estimate["azimuth_deg"],
-            estimate["elevation_deg"],
-        )
-        errors = {
-            "range_m": float(abs(estimate["range_m"] - range_m)),
-            "radial_velocity_mps": float(
-                abs(estimate["radial_velocity_mps"] - radial_velocity_mps)
-            ),
-            "azimuth_deg": float(abs(estimate["azimuth_deg"] - azimuth_deg)),
-            "elevation_deg": float(
-                abs(estimate["elevation_deg"] - elevation_deg)
-            ),
-            "horizontal_m": float(
-                np.linalg.norm(estimate_xyz[:2] - truth_xyz[:2])
-            ),
-            "vertical_m": float(abs(estimate_xyz[2] - truth_xyz[2])),
-        }
-    warnings = []
-    if config.antenna.spacing_horizontal_lambda > 0.5:
-        warnings.append("horizontal_spatial_aliasing")
-    if config.antenna.spacing_vertical_lambda > 0.5:
-        warnings.append("vertical_spatial_aliasing")
+
     result = {
         "seed": int(random_seed),
-        "snr_db": float(snr_db),
-        "aci_degradation_db": float(aci_degradation_db),
+        "snr_db_per_port_at_beam_center": float(input_snr_db),
+        "extra_noise_degradation_db": float(degradation_db),
+        "effective_snr_db": float(effective_snr_db),
         "truth": {
-            "range_m": float(range_m),
-            "radial_velocity_mps": float(radial_velocity_mps),
-            "azimuth_deg": float(azimuth_deg),
-            "elevation_deg": float(elevation_deg),
+            "range_m": target.range_m,
+            "radial_velocity_mps": target.radial_velocity_mps,
+            "azimuth_deg": target.azimuth_deg,
+            "elevation_deg": target.elevation_deg,
+            "range_index": truth_range_index,
+            "doppler_index": truth_doppler_index,
+        },
+        "tracking_beam": {
+            "azimuth_deg": beam.azimuth_deg,
+            "elevation_deg": beam.elevation_deg,
+            "target_direction_mode": beam.target_direction_mode,
+            "azimuth_offset_deg": direction["azimuth_offset_deg"],
+            "elevation_offset_deg": direction["elevation_offset_deg"],
+            "tx_relative_gain": direction["tx_relative_gain"],
+            "tx_relative_gain_db": direction["tx_relative_gain_db"],
+            "rx_relative_gain": float(rx_relative_gain),
+            "rx_relative_gain_db": float(rx_relative_gain_db),
+            "coherent_center_gain_db": float(coherent_center_gain_db),
+            "gain_region": _gain_region(direction["tx_relative_gain_db"]),
         },
         "detected": detected,
-        "estimate": estimate,
-        "errors": errors,
+        "detection_peak": detection_peak,
+        "spatial_diagnostic": spatial_diagnostic,
         "cfar": {
-            "map_p_f1_target": float(config.cfar.pfa),
-            "cell_pfa": float(cell_pfa),
+            "pfa_cell": float(config.cfar.pfa_cell),
             "available_cells": int(available_cells),
-            "looks": int(cfar["looks"]),
+            "looks": 1,
             "alpha": float(cfar["alpha"]),
             "detected_cells": int(np.sum(cfar["detections"])),
             "detected_clusters": len(clusters),
-            "unmatched_clusters": len(clusters) - (1 if detected else 0),
+            "matched_clusters": len(matched_clusters),
+            "unmatched_clusters": len(unmatched_clusters),
         },
         "processing": {
+            "model": "fast_post_fft_single_path_narrowband_array",
             "range_bin_m": rd["range_bin_m"],
             "velocity_bin_mps": rd["velocity_bin_mps"],
             "range_window": rd["range_window"],
             "doppler_window": rd["doppler_window"],
+            "cp_duration_s": float(config.waveform.cp_duration_s),
+            "target_delay_s": float(2.0 * target.range_m / SPEED_OF_LIGHT_MPS),
+            "symbol_times_s": [float(value) for value in timing["symbol_times_s"]],
+            "slow_time_sampling_interval_s": timing[
+                "slow_time_sampling_interval_s"
+            ],
+            "coherent_processing_time_s": timing["coherent_processing_time_s"],
+            "doppler_bin_hz": timing["doppler_bin_hz"],
+            "unambiguous_doppler_hz": timing["unambiguous_doppler_hz"],
+            "unambiguous_velocity_mps": timing["unambiguous_velocity_mps"],
+            "normalized_doppler": timing["normalized_doppler"],
+            "matching_range_gate_bins": config.matching.range_gate_bins,
+            "matching_doppler_gate_bins": config.matching.doppler_gate_bins,
+            "matching_range_gate_m": float(
+                config.matching.range_gate_bins * rd["range_bin_m"]
+            ),
+            "matching_velocity_gate_mps": float(
+                config.matching.doppler_gate_bins * rd["velocity_bin_mps"]
+            ),
         },
-        "warnings": warnings,
+        "warnings": sorted(set(warnings_list)),
     }
     if return_arrays:
         result["_arrays"] = {
@@ -317,43 +449,64 @@ def run_snapshot(
 
 
 def _target_free_cluster_count(
-    config: SimulationConfig,
-    seed: int,
-    aci_degradation_db: float,
+    config: TrackingSimulationConfig,
+    grid_seed: int,
+    noise_seed: int,
+    snr_db_per_port_at_beam_center: float,
+    extra_noise_degradation_db: float,
+    weights: np.ndarray,
 ) -> int:
-    grid = make_known_grid(config.waveform, seed)
-    variance = float(10.0 ** (aci_degradation_db / 10.0))
+    grid = make_known_grid(config.waveform, grid_seed)
+    variance = noise_variances(
+        snr_db_per_port_at_beam_center, extra_noise_degradation_db
+    )["total"]
     received = simulate_noise_grid(
         config.waveform,
-        config.antenna.rx_ports,
-        seed=seed + 1,
+        config.array.rx_ports,
+        seed=noise_seed,
         variance=variance,
     )
+    channel = estimate_channel_grid(received, grid)
+    beamformed_channel = beamform_channel_grid(channel, weights)
     rd = construct_range_doppler(
-        received, grid, config.waveform, config.scenario.carrier_hz
+        beamformed_channel, config.waveform, config.scenario.carrier_hz
     )
-    available_cells = cfar_available_cell_count(
-        rd["power"].shape,
-        config.cfar.training_range,
-        config.cfar.training_doppler,
-        config.cfar.guard_range,
-        config.cfar.guard_doppler,
-    )
-    cell_pfa = cell_pfa_from_map_pfa(config.cfar.pfa, available_cells)
     cfar = ca_cfar_2d(
         rd["power"],
-        pfa=cell_pfa,
+        pfa=config.cfar.pfa_cell,
         training_range=config.cfar.training_range,
         training_doppler=config.cfar.training_doppler,
         guard_range=config.cfar.guard_range,
         guard_doppler=config.cfar.guard_doppler,
-        looks=config.antenna.rx_ports,
     )
     return len(cluster_detection_peaks(cfar["detections"], rd["power"]))
 
 
-def aggregate_phy_metrics(target_results, target_free_cluster_counts):
-    """Aggregate RAN1 P_F1 and P_F2 without collapsing their definitions."""
+def _wilson_bounds(successes: int, trials: int) -> Dict[str, float]:
+    """Return one-sided 95% Wilson lower and upper probability bounds."""
+
+    if trials <= 0 or successes < 0 or successes > trials:
+        raise ValueError("invalid binomial counts")
+    z = 1.6448536269514722
+    probability = successes / float(trials)
+    denominator = 1.0 + z * z / trials
+    center = (probability + z * z / (2.0 * trials)) / denominator
+    radius = z * np.sqrt(
+        probability * (1.0 - probability) / trials
+        + z * z / (4.0 * trials * trials)
+    ) / denominator
+    return {
+        "lower": float(max(0.0, center - radius)),
+        "upper": float(min(1.0, center + radius)),
+    }
+
+
+def aggregate_phy_metrics(
+    target_results,
+    target_free_cluster_counts,
+    config: TrackingSimulationConfig,
+) -> Dict[str, object]:
+    """Aggregate detection and map false-alarm metrics with distinct denominators."""
 
     target_results = list(target_results)
     target_free_cluster_counts = list(target_free_cluster_counts)
@@ -361,53 +514,52 @@ def aggregate_phy_metrics(target_results, target_free_cluster_counts):
     if trials == 0 or len(target_free_cluster_counts) != trials:
         raise ValueError("target and target-free trial lists must be non-empty and equal")
     detections = sum(bool(result["detected"]) for result in target_results)
-    pd = detections / float(trials)
-    pf1 = sum(count > 0 for count in target_free_cluster_counts) / float(trials)
-    total_detected_clusters = sum(
+    target_free_maps_with_detections = sum(
+        count > 0 for count in target_free_cluster_counts
+    )
+    target_maps_with_false_clusters = sum(
+        result["cfar"]["unmatched_clusters"] > 0 for result in target_results
+    )
+    total_target_clusters = sum(
         result["cfar"]["detected_clusters"] for result in target_results
     )
-    unmatched_clusters = sum(
+    total_false_target_clusters = sum(
         result["cfar"]["unmatched_clusters"] for result in target_results
     )
-    pf2 = (
-        unmatched_clusters / float(total_detected_clusters)
-        if total_detected_clusters
-        else 0.0
-    )
-    matched_errors = [
-        result["errors"]
-        for result in target_results
-        if result["detected"] and result["errors"] is not None
-    ]
+    total_false_empty_clusters = sum(target_free_cluster_counts)
+    pd = detections / float(trials)
+    pf1_map = target_free_maps_with_detections / float(trials)
+    pf2_map = target_maps_with_false_clusters / float(trials)
+    pd_bounds = _wilson_bounds(detections, trials)
+    pf1_bounds = _wilson_bounds(target_free_maps_with_detections, trials)
+    pf2_bounds = _wilson_bounds(target_maps_with_false_clusters, trials)
 
-    error_percentiles = {}
-    for name in (
-        "horizontal_m",
-        "vertical_m",
-        "range_m",
-        "radial_velocity_mps",
-    ):
-        values = [errors[name] for errors in matched_errors]
-        error_percentiles[name] = {
-            "median": float(np.median(values)) if values else None,
-            "p95": float(np.percentile(values, 95)) if values else None,
+    gain_regions = {}
+    for region in ("beam_center", "beam_middle", "beam_edge"):
+        region_results = [
+            result
+            for result in target_results
+            if result["tracking_beam"]["gain_region"] == region
+        ]
+        gain_regions[region] = {
+            "trials": len(region_results),
+            "pd": (
+                float(np.mean([result["detected"] for result in region_results]))
+                if region_results
+                else None
+            ),
         }
-    enough_trials = trials >= 20
+    tx_gain_samples = [
+        result["tracking_beam"]["tx_relative_gain_db"]
+        for result in target_results
+    ]
+    enough_trials = trials >= config.monte_carlo.evaluation_trials
     checks = {
-        "pd_at_least_0_95": pd >= 0.95 - 1e-12,
-        "pf1_at_most_0_05": pf1 <= 0.05 + 1e-12,
-        "pf2_at_most_0_05": pf2 <= 0.05 + 1e-12,
-        "horizontal_p95_at_most_5_m": bool(
-            error_percentiles["horizontal_m"]["p95"] is not None
-            and error_percentiles["horizontal_m"]["p95"] <= 5.0
+        "pd_95_lower_at_least_target": bool(
+            pd_bounds["lower"] >= config.evaluation.pd_target
         ),
-        "vertical_p95_at_most_8_m": bool(
-            error_percentiles["vertical_m"]["p95"] is not None
-            and error_percentiles["vertical_m"]["p95"] <= 8.0
-        ),
-        "velocity_p95_at_most_4_mps": bool(
-            error_percentiles["radial_velocity_mps"]["p95"] is not None
-            and error_percentiles["radial_velocity_mps"]["p95"] <= 4.0
+        "pf1_map_95_upper_at_most_target": bool(
+            pf1_bounds["upper"] <= config.evaluation.pf1_map_target
         ),
     }
     return {
@@ -415,15 +567,34 @@ def aggregate_phy_metrics(target_results, target_free_cluster_counts):
         "trial_resolution": 1.0 / trials,
         "pd": float(pd),
         "pmiss": float(1.0 - pd),
-        "pf1": float(pf1),
-        "pf2": float(pf2),
-        "matched_trials": len(matched_errors),
-        "target_free_trials_with_detections": int(
-            sum(count > 0 for count in target_free_cluster_counts)
+        "pf1_map": float(pf1_map),
+        "pf2_map": float(pf2_map),
+        "false_clusters_per_empty_map": float(
+            total_false_empty_clusters / float(trials)
         ),
-        "unmatched_clusters": int(unmatched_clusters),
-        "all_target_trial_clusters": int(total_detected_clusters),
-        "errors": error_percentiles,
+        "false_clusters_per_target_map": float(
+            total_false_target_clusters / float(trials)
+        ),
+        "detected_cluster_fraction_false": float(
+            total_false_target_clusters / float(total_target_clusters)
+            if total_target_clusters
+            else 0.0
+        ),
+        "confidence_95": {
+            "pd_lower": pd_bounds["lower"],
+            "pf1_map_upper": pf1_bounds["upper"],
+            "pf2_map_upper": pf2_bounds["upper"],
+        },
+        "target_free_trials_with_detections": int(
+            target_free_maps_with_detections
+        ),
+        "target_trials_with_false_clusters": int(
+            target_maps_with_false_clusters
+        ),
+        "false_clusters_in_target_maps": int(total_false_target_clusters),
+        "all_target_trial_clusters": int(total_target_clusters),
+        "pd_by_tx_gain_region": gain_regions,
+        "tx_relative_gain_db_cdf": empirical_cdf(tx_gain_samples),
         "checks": checks,
         "kpi_status": "evaluated" if enough_trials else "insufficient_trials",
         "kpi_pass": bool(all(checks.values())) if enough_trials else None,
@@ -431,22 +602,37 @@ def aggregate_phy_metrics(target_results, target_free_cluster_counts):
 
 
 def run_phy_monte_carlo(
-    config: SimulationConfig,
-    snr_db: float,
-    aci_degradation_db: float = 0.0,
+    config: TrackingSimulationConfig,
+    snr_db_per_port_at_beam_center: Optional[float] = None,
+    extra_noise_degradation_db: Optional[float] = None,
     trials: Optional[int] = None,
-    range_m: float = 150.0,
-    radial_velocity_mps: float = 20.0,
-    azimuth_deg: float = 10.0,
-    elevation_deg: float = 5.0,
+    range_m: Optional[float] = None,
+    radial_velocity_mps: Optional[float] = None,
+    target_azimuth_deg: Optional[float] = None,
+    target_elevation_deg: Optional[float] = None,
     seed: Optional[int] = None,
 ) -> Dict[str, object]:
-    """Evaluate representative target and strict target-free trials."""
+    """Evaluate matched target and target-free trials through the same chain."""
 
-    trial_count = config.monte_carlo.phy_trials if trials is None else trials
+    trial_count = config.monte_carlo.smoke_trials if trials is None else trials
     if trial_count <= 0:
         raise ValueError("PHY trial count must be positive")
     base_seed = config.monte_carlo.seed if seed is None else seed
+    input_snr_db = (
+        config.noise.snr_db_per_port_at_beam_center
+        if snr_db_per_port_at_beam_center is None
+        else snr_db_per_port_at_beam_center
+    )
+    degradation_db = (
+        config.noise.extra_noise_degradation_db
+        if extra_noise_degradation_db is None
+        else extra_noise_degradation_db
+    )
+    weights = tracking_beam_weights(
+        config.tracking_beam.azimuth_deg,
+        config.tracking_beam.elevation_deg,
+        config.array,
+    )
     target_results = []
     target_free_clusters = []
     for trial_index in range(trial_count):
@@ -454,33 +640,31 @@ def run_phy_monte_carlo(
         target_results.append(
             run_snapshot(
                 config,
-                snr_db=snr_db,
-                aci_degradation_db=aci_degradation_db,
+                snr_db_per_port_at_beam_center=input_snr_db,
+                extra_noise_degradation_db=degradation_db,
                 range_m=range_m,
                 radial_velocity_mps=radial_velocity_mps,
-                azimuth_deg=azimuth_deg,
-                elevation_deg=elevation_deg,
+                target_azimuth_deg=target_azimuth_deg,
+                target_elevation_deg=target_elevation_deg,
                 seed=target_seed,
             )
         )
         target_free_clusters.append(
             _target_free_cluster_count(
                 config,
-                seed=target_seed + 2,
-                aci_degradation_db=aci_degradation_db,
+                grid_seed=target_seed,
+                noise_seed=target_seed + 2,
+                snr_db_per_port_at_beam_center=input_snr_db,
+                extra_noise_degradation_db=degradation_db,
+                weights=weights,
             )
         )
     return {
-        "snr_db": float(snr_db),
-        "aci_degradation_db": float(aci_degradation_db),
-        "truth": {
-            "range_m": float(range_m),
-            "radial_velocity_mps": float(radial_velocity_mps),
-            "azimuth_deg": float(azimuth_deg),
-            "elevation_deg": float(elevation_deg),
-        },
+        "snr_db_per_port_at_beam_center": float(input_snr_db),
+        "extra_noise_degradation_db": float(degradation_db),
+        "target_direction_mode": config.tracking_beam.target_direction_mode,
         "metrics": aggregate_phy_metrics(
-            target_results, target_free_clusters
+            target_results, target_free_clusters, config
         ),
         "warnings": sorted(
             {

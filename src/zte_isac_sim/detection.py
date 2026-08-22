@@ -1,9 +1,8 @@
-"""Range-Doppler processing, 2D CA-CFAR, and spatial FFT estimation."""
+"""Coherent tracking-beam range-Doppler processing and 2D CA-CFAR."""
 
 from typing import Dict, Optional
 
 import numpy as np
-from scipy.special import betaincinv
 from scipy.signal.windows import blackmanharris
 from scipy.ndimage import label
 
@@ -30,46 +29,14 @@ def training_cell_count(
     return count
 
 
-def cfar_alpha(pfa: float, training_cells: int, looks: int = 1) -> float:
-    """Return CA-CFAR scaling for one or more summed complex-power looks.
-
-    For ``looks=1`` this reduces exactly to the exponential-noise equation
-    shown in R4-2611910.  Summing independent port powers produces a Gamma
-    variate; the beta-prime quantile keeps the requested cell Pfa calibrated.
-    """
+def cfar_alpha(pfa: float, training_cells: int) -> float:
+    """Return the standard exponential single-look CA-CFAR scale."""
 
     if not 0.0 < pfa < 1.0:
         raise ValueError("Pfa must be between zero and one")
     if training_cells <= 0:
         raise ValueError("training cell count must be positive")
-    if not isinstance(looks, (int, np.integer)) or looks <= 0:
-        raise ValueError("looks must be a positive integer")
-    if looks == 1:
-        return float(training_cells * (pfa ** (-1.0 / training_cells) - 1.0))
-    beta_quantile = float(
-        betaincinv(looks, looks * training_cells, 1.0 - pfa)
-    )
-    return float(
-        training_cells * beta_quantile / max(1.0 - beta_quantile, 1e-15)
-    )
-
-
-def cell_pfa_from_map_pfa(map_pfa: float, available_cells: int) -> float:
-    """Convert strict target-free map P_F1 to an independent-cell Pfa."""
-
-    if not 0.0 < map_pfa < 1.0:
-        raise ValueError("map Pfa must be between zero and one")
-    if available_cells <= 0:
-        raise ValueError("available cell count must be positive")
-    return float(-np.expm1(np.log1p(-map_pfa) / available_cells))
-
-
-def map_pfa_from_cell_pfa(cell_pfa: float, available_cells: int) -> float:
-    if not 0.0 < cell_pfa < 1.0:
-        raise ValueError("cell Pfa must be between zero and one")
-    if available_cells <= 0:
-        raise ValueError("available cell count must be positive")
-    return float(-np.expm1(available_cells * np.log1p(-cell_pfa)))
+    return float(training_cells * (pfa ** (-1.0 / training_cells) - 1.0))
 
 
 def cfar_available_cell_count(
@@ -118,7 +85,6 @@ def ca_cfar_2d(
     training_doppler: int,
     guard_range: int,
     guard_doppler: int,
-    looks: int = 1,
 ) -> Dict[str, np.ndarray]:
     """Apply non-wrapping cell-averaging CFAR to a Doppler-by-range map."""
 
@@ -146,7 +112,7 @@ def ca_cfar_2d(
         training_range : training_range + full_sum.shape[1],
     ]
     local_noise = (full_sum - guard_sum) / float(count)
-    alpha = cfar_alpha(pfa, count, looks=looks)
+    alpha = cfar_alpha(pfa, count)
     local_threshold = alpha * local_noise
 
     threshold = np.full(power.shape, np.inf, dtype=float)
@@ -164,7 +130,7 @@ def ca_cfar_2d(
         "available": available,
         "detections": detections,
         "training_cells": count,
-        "looks": int(looks),
+        "looks": 1,
         "alpha": alpha,
     }
 
@@ -195,43 +161,57 @@ def cluster_detection_peaks(detections, power_map):
     return sorted(peaks, key=lambda peak: (-peak["power"], peak["doppler_index"], peak["range_index"]))
 
 
-def construct_range_doppler(
-    received_grid,
-    known_grid,
-    waveform: WaveformConfig,
-    carrier_hz: float,
-) -> Dict[str, object]:
-    """Estimate the channel and build a Doppler-by-range complex cube."""
+def estimate_channel_grid(received_grid, known_grid) -> np.ndarray:
+    """Perform per-port LS estimation using the known occupied RE grid."""
 
     received = np.asarray(received_grid)
     known = np.asarray(known_grid)
+    if received.ndim != 3 or known.ndim != 2 or received.shape[:2] != known.shape:
+        raise ValueError("received and known grids must have matching RE dimensions")
+    if np.any(np.abs(known) == 0.0):
+        raise ValueError("known symbols must be nonzero")
+    return received / known[:, :, None]
+
+
+def beamform_channel_grid(channel_grid, weights) -> np.ndarray:
+    """Coherently combine an LS channel cube with unit-norm tracking weights."""
+
+    channel = np.asarray(channel_grid)
+    weight = np.asarray(weights).reshape(-1)
+    if channel.ndim != 3 or channel.shape[2] != weight.size:
+        raise ValueError("channel port dimension does not match tracking weights")
+    if weight.size == 0 or not np.all(np.isfinite(weight)):
+        raise ValueError("tracking weights must be non-empty and finite")
+    norm_squared = float(np.vdot(weight, weight).real)
+    if not np.isclose(norm_squared, 1.0, rtol=1e-7, atol=1e-9):
+        raise ValueError("tracking weights must have unit norm")
+    return np.einsum("mkp,p->mk", channel, np.conj(weight), optimize=True)
+
+
+def _transform_channel(channel_grid, waveform: WaveformConfig) -> np.ndarray:
+    channel = np.asarray(channel_grid)
     expected = (waveform.sensing_symbols, waveform.occupied_subcarriers)
-    if known.shape != expected or received.shape[:2] != expected or received.ndim != 3:
-        raise ValueError("received or known grid shape does not match waveform")
-    if carrier_hz <= 0.0 or np.any(np.abs(known) == 0.0):
-        raise ValueError("carrier must be positive and known symbols nonzero")
-    # NumPy 1.x promotes FFT outputs to complex128.  Process one port at a
-    # time and store complex64 results so the 273-RB/256-symbol/16-port
-    # baseline does not require several simultaneous multi-hundred-MB cubes.
-    cube = np.empty(received.shape, dtype=np.complex64)
-    power = np.zeros(received.shape[:2], dtype=float)
+    if channel.shape != expected:
+        raise ValueError("beamformed channel shape does not match waveform")
+    if not np.all(np.isfinite(channel)):
+        raise ValueError("beamformed channel must be finite")
     range_window = _processing_window(
         waveform.range_window, waveform.occupied_subcarriers
     )
     doppler_window = _processing_window(
         waveform.doppler_window, waveform.sensing_symbols
     )
-    for port_index in range(received.shape[2]):
-        channel = received[:, :, port_index] / known
-        channel *= range_window[None, :]
-        delay_profile = np.fft.ifft(
-            np.fft.ifftshift(channel, axes=1), axis=1
-        )
-        port_cube = np.fft.fftshift(
-            np.fft.fft(delay_profile * doppler_window[:, None], axis=0), axes=0
-        )
-        cube[:, :, port_index] = port_cube.astype(np.complex64)
-        power += np.abs(port_cube) ** 2
+    windowed = channel * range_window[None, :]
+    delay_profile = np.fft.ifft(np.fft.ifftshift(windowed, axes=1), axis=1)
+    transformed = np.fft.fftshift(
+        np.fft.fft(delay_profile * doppler_window[:, None], axis=0), axes=0
+    )
+    return transformed.astype(np.complex64)
+
+
+def _range_doppler_axes(waveform: WaveformConfig, carrier_hz: float):
+    if carrier_hz <= 0.0:
+        raise ValueError("carrier must be positive")
     range_bin_m = SPEED_OF_LIGHT_MPS / (
         2.0 * waveform.occupied_subcarriers * waveform.scs_hz
     )
@@ -244,16 +224,106 @@ def construct_range_doppler(
     )
     velocity_bin_mps = abs(velocity_axis_mps[1] - velocity_axis_mps[0])
     return {
-        "cube": cube,
-        "power": power,
         "range_axis_m": range_axis_m,
         "doppler_axis_hz": doppler_axis_hz,
         "velocity_axis_mps": velocity_axis_mps,
         "range_bin_m": float(range_bin_m),
         "velocity_bin_mps": float(velocity_bin_mps),
+    }
+
+
+def construct_range_doppler(
+    beamformed_channel_grid,
+    waveform: WaveformConfig,
+    carrier_hz: float,
+) -> Dict[str, object]:
+    """Build a single-channel Doppler-by-range map after spatial combining."""
+
+    complex_map = _transform_channel(beamformed_channel_grid, waveform)
+    axes = _range_doppler_axes(waveform, carrier_hz)
+    return {
+        "complex": complex_map,
+        "power": np.abs(complex_map) ** 2,
+        **axes,
         "range_window": waveform.range_window,
         "doppler_window": waveform.doppler_window,
     }
+
+
+def construct_range_doppler_cube(
+    channel_grid,
+    waveform: WaveformConfig,
+    carrier_hz: float,
+) -> Dict[str, object]:
+    """Build an optional per-port RD cube for spatial diagnostics only."""
+
+    channel = np.asarray(channel_grid)
+    expected = (waveform.sensing_symbols, waveform.occupied_subcarriers)
+    if channel.ndim != 3 or channel.shape[:2] != expected:
+        raise ValueError("channel cube shape does not match waveform")
+    cube = np.empty(channel.shape, dtype=np.complex64)
+    for port_index in range(channel.shape[2]):
+        cube[:, :, port_index] = _transform_channel(
+            channel[:, :, port_index], waveform
+        )
+    return {
+        "cube": cube,
+        **_range_doppler_axes(waveform, carrier_hz),
+        "range_window": waveform.range_window,
+        "doppler_window": waveform.doppler_window,
+    }
+
+
+def range_doppler_port_values(
+    channel_grid,
+    waveform: WaveformConfig,
+    doppler_index: int,
+    range_index: int,
+) -> np.ndarray:
+    """Evaluate one RD cell across ports without allocating the full cube."""
+
+    channel = np.asarray(channel_grid)
+    expected = (waveform.sensing_symbols, waveform.occupied_subcarriers)
+    if channel.ndim != 3 or channel.shape[:2] != expected:
+        raise ValueError("channel cube shape does not match waveform")
+    if not 0 <= doppler_index < waveform.sensing_symbols:
+        raise ValueError("Doppler index is outside the RD map")
+    if not 0 <= range_index < waveform.occupied_subcarriers:
+        raise ValueError("range index is outside the RD map")
+    range_window = _processing_window(
+        waveform.range_window, waveform.occupied_subcarriers
+    )
+    doppler_window = _processing_window(
+        waveform.doppler_window, waveform.sensing_symbols
+    )
+    range_kernel = np.exp(
+        1j
+        * 2.0
+        * np.pi
+        * np.arange(waveform.occupied_subcarriers)
+        * range_index
+        / waveform.occupied_subcarriers
+    ) / waveform.occupied_subcarriers
+    unshifted_doppler_index = (
+        doppler_index + waveform.sensing_symbols // 2
+    ) % waveform.sensing_symbols
+    doppler_kernel = np.exp(
+        -1j
+        * 2.0
+        * np.pi
+        * np.arange(waveform.sensing_symbols)
+        * unshifted_doppler_index
+        / waveform.sensing_symbols
+    )
+    values = np.empty(channel.shape[2], dtype=np.complex64)
+    for port_index in range(channel.shape[2]):
+        windowed = channel[:, :, port_index] * range_window[None, :]
+        shifted = np.fft.ifftshift(windowed, axes=1)
+        delay_cell = shifted @ range_kernel
+        values[port_index] = np.sum(
+            delay_cell * doppler_window * doppler_kernel
+        )
+    return values
 
 
 def estimate_peak(
@@ -270,7 +340,6 @@ def estimate_peak(
         raise ValueError("no eligible peak")
     masked = np.where(eligible, power, -np.inf)
     doppler_index, range_index = np.unravel_index(np.argmax(masked), power.shape)
-    cube = np.asarray(range_doppler["cube"])
     return {
         "doppler_index": int(doppler_index),
         "range_index": int(range_index),
@@ -280,7 +349,6 @@ def estimate_peak(
             range_doppler["velocity_axis_mps"][doppler_index]
         ),
         "power": float(power[doppler_index, range_index]),
-        "port_values": cube[doppler_index, range_index, :].copy(),
     }
 
 
