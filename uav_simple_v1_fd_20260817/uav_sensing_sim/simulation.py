@@ -15,25 +15,34 @@ from .config import (
     SimConfig,
     Target,
     build_beams,
+    cp_safe_range_m,
     default_config,
     derived_axes,
+    effective_cp_safe_range_m,
     ideal_beam_voltage_gain,
     make_target,
     propagate_target,
+    range_search_mask,
     validate_config,
+)
+from .impairments import (
+    apply_frequency_domain_impairments,
+    frequency_domain_impairment_terms,
+    hardware_impairment_metadata,
 )
 from .model import (
     actual_re_snr_db,
+    build_target_channel_realization,
     make_qpsk_reference,
     noise_power_per_re,
     reference_re_snr_db,
     reference_received_power_w,
     simulate_fd_echo_multi,
-    simulate_target_component,
     target_reference_voltage_magnitude,
 )
 from .processing import (
     ca_cfar_2d,
+    cfar_threshold_factor,
     cfar_valid_cut_count,
     detections_from_peaks,
     estimate_angles_bartlett,
@@ -44,16 +53,15 @@ from .processing import (
     processing_window,
     range_doppler_cube,
 )
+from .time_channel import ReceivedGrid, simulate_td_echo_multi
 
 
 def _target_tuple(targets: Target | Sequence[Target]) -> tuple[Target, ...]:
-    """Normalize a single target or a target sequence to a non-empty tuple."""
+    """Normalize a target or sequence; an empty tuple is an explicit H0 scene."""
 
     if isinstance(targets, Target):
         return (targets,)
     target_tuple = tuple(targets)
-    if not target_tuple:
-        raise ValueError("a scene must contain at least one target")
     if not all(isinstance(target, Target) for target in target_tuple):
         raise TypeError("every scene item must be a Target")
     return target_tuple
@@ -89,7 +97,7 @@ def _build_snr_diagnostics(
     beam: Beam,
     targets: tuple[Target, ...],
     X: np.ndarray,
-    phases_rad: tuple[float, ...],
+    component_Y_active: Sequence[np.ndarray],
     snr_overrides_db: Sequence[float | None],
     axes: dict[str, np.ndarray],
     P_RD: np.ndarray,
@@ -113,17 +121,9 @@ def _build_snr_diagnostics(
         [np.zeros(cfg.n_rx, dtype=np.complex64) for _ in targets]
         for _ in targets
     ]
-    for component_index, (target, phase_rad, override_db) in enumerate(
-        zip(targets, phases_rad, snr_overrides_db)
-    ):
-        Y_component = simulate_target_component(
-            cfg,
-            beam,
-            target,
-            X,
-            phase_rad=phase_rad,
-            snr_in_db=override_db,
-        )
+    if len(component_Y_active) != len(targets):
+        raise ValueError("component_Y_active must contain one cube per target")
+    for component_index, Y_component in enumerate(component_Y_active):
         H_component = estimate_channel(Y_component, X)
         RD_component = range_doppler_cube(H_component, cfg)
         for cell_index, (range_bin, doppler_bin) in enumerate(target_cells):
@@ -137,7 +137,7 @@ def _build_snr_diagnostics(
         * (2 * (cfg.train_d + cfg.guard_d) + 1)
         - (2 * cfg.guard_r + 1) * (2 * cfg.guard_d + 1)
     )
-    cfar_alpha = n_train * (cfg.pfa_per_cut ** (-1.0 / n_train) - 1.0)
+    cfar_alpha = cfar_threshold_factor(cfg)
     rows: list[dict[str, Any]] = []
     for target_index, (target, override_db, cell) in enumerate(
         zip(targets, snr_overrides_db, target_cells)
@@ -160,6 +160,7 @@ def _build_snr_diagnostics(
         rows.append(
             {
                 "target_index": target_index,
+                "signal_engine": cfg.signal_engine,
                 "amplitude_mode": cfg.amplitude_mode,
                 "range_bin": range_bin,
                 "doppler_bin": doppler_bin,
@@ -193,6 +194,86 @@ def _build_snr_diagnostics(
     return rows
 
 
+def simulate_received_grid(
+    cfg: SimConfig,
+    beam: Beam,
+    targets: Sequence[Target],
+    X: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    noise_enabled: bool = True,
+    phases_rad: Sequence[float] | None = None,
+    snr_overrides_db: Sequence[float | None] | None = None,
+    return_components: bool = False,
+    impairment_rng: np.random.Generator | None = None,
+    return_impairment_intermediates: bool = False,
+) -> ReceivedGrid:
+    """Route one scene through the selected FD oracle or TD OFDM engine."""
+
+    if cfg.signal_engine == "td_ofdm":
+        return simulate_td_echo_multi(
+            cfg,
+            beam,
+            targets,
+            X,
+            rng,
+            noise_enabled=noise_enabled,
+            phases_rad=phases_rad,
+            snr_overrides_db=snr_overrides_db,
+            return_components=return_components,
+            impairment_rng=impairment_rng,
+            return_impairment_intermediates=return_impairment_intermediates,
+        )
+    if cfg.signal_engine == "fd_reference":
+        output = simulate_fd_echo_multi(
+            cfg,
+            beam,
+            targets,
+            X,
+            rng,
+            noise_enabled=noise_enabled,
+            phases_rad=phases_rad,
+            snr_overrides_db=snr_overrides_db,
+            return_components=return_components,
+        )
+        if return_components:
+            Y_active, components = output
+        else:
+            Y_active = output
+            components = None
+        impairment_intermediates = None
+        if cfg.hardware.enabled:
+            impairment_rng = (
+                np.random.default_rng(cfg.hardware.phase_noise_seed)
+                if impairment_rng is None
+                else impairment_rng
+            )
+            terms = frequency_domain_impairment_terms(cfg, beam, impairment_rng)
+            if return_impairment_intermediates:
+                impairment_intermediates = {
+                    "ideal_Y_active": Y_active.copy(),
+                    "receiver_phasor": terms.phasor.copy(),
+                    "cfo_phase_rad": terms.cfo_phase_rad.copy(),
+                    "phase_noise_rad": terms.phase_noise_rad.copy(),
+                    "sfo_phase_rad": terms.sfo_phase_rad.copy(),
+                }
+            Y_active = apply_frequency_domain_impairments(Y_active, terms)
+            if components is not None:
+                components = tuple(
+                    apply_frequency_domain_impairments(component, terms)
+                    for component in components
+                )
+        return ReceivedGrid(
+            Y_active=Y_active,
+            component_Y_active=components,
+            engine_name="fd_reference",
+            noise_power_per_re=float(noise_power_per_re(cfg)),
+            impairment_metadata=hardware_impairment_metadata(cfg, "fd_reference"),
+            impairment_intermediates=impairment_intermediates,
+        )
+    raise ValueError(f"unsupported signal engine: {cfg.signal_engine}")
+
+
 def run_one_beam_drop(
     cfg: SimConfig,
     beam: Beam,
@@ -201,7 +282,10 @@ def run_one_beam_drop(
     rng: np.random.Generator,
     *,
     snr_in_db: float | None = None,
+    noise_enabled: bool = True,
+    phases_rad: Sequence[float] | None = None,
     keep_intermediates: bool = True,
+    impairment_rng: np.random.Generator | None = None,
 ) -> dict[str, Any]:
     """Generate and independently process one beam containing one or more targets.
 
@@ -211,30 +295,44 @@ def run_one_beam_drop(
     """
 
     targets = _target_tuple(target)
+    for scene_target in targets:
+        if not cfg.range_search_min_m <= scene_target.range_m <= cfg.range_search_max_m:
+            raise ValueError("every target range must lie inside the configured search ROI")
     beam_gains = tuple(
         ideal_beam_voltage_gain(beam, scene_target, cfg.beam_pattern)
         for scene_target in targets
     )
     overrides = [snr_in_db] * len(targets) if snr_in_db is not None else [None] * len(targets)
-    phases = tuple(
-        float(value) for value in rng.uniform(0.0, 2.0 * np.pi, len(targets))
+    phases = (
+        tuple(float(value) for value in rng.uniform(0.0, 2.0 * np.pi, len(targets)))
+        if phases_rad is None
+        else tuple(float(value) for value in phases_rad)
     )
-    Y = simulate_fd_echo_multi(
+    if len(phases) != len(targets):
+        raise ValueError("phases_rad must have one value per target")
+    received = simulate_received_grid(
         cfg,
         beam,
         targets,
         X,
         rng,
-        noise_enabled=True,
+        noise_enabled=noise_enabled,
         phases_rad=phases,
         snr_overrides_db=overrides,
+        return_components=True,
+        impairment_rng=impairment_rng,
+        return_impairment_intermediates=(
+            keep_intermediates and cfg.hardware.enabled
+        ),
     )
+    Y = received.Y_active
     H = estimate_channel(Y, X)
     RD = range_doppler_cube(H, cfg)
     P_RD = make_rd_power(RD)
-    mask, threshold = ca_cfar_2d(P_RD, cfg)
-    peaks = extract_local_peaks(mask, P_RD)
     axes = derived_axes(cfg)
+    search_mask = range_search_mask(cfg, axes)
+    mask, threshold = ca_cfar_2d(P_RD, cfg, search_mask=search_mask)
+    peaks = extract_local_peaks(mask, P_RD)
     detections = detections_from_peaks(RD, P_RD, peaks, beam, axes, cfg)
     strongest_detection = detections[0] if detections else None
     snr_diagnostics = _build_snr_diagnostics(
@@ -242,7 +340,7 @@ def run_one_beam_drop(
         beam,
         targets,
         X,
-        phases,
+        received.component_Y_active or (),
         overrides,
         axes,
         P_RD,
@@ -269,16 +367,37 @@ def run_one_beam_drop(
         "detected": bool(detections),
         "target_signal_present": any(gain > 0.0 for gain in beam_gains),
         "target_signal_present_by_target": tuple(gain > 0.0 for gain in beam_gains),
-        "beam_gain_voltage": beam_gains[0] if len(beam_gains) == 1 else max(beam_gains),
+        "beam_gain_voltage": (
+            beam_gains[0] if len(beam_gains) == 1 else max(beam_gains, default=0.0)
+        ),
         "beam_gains_voltage": beam_gains,
         "beam": beam,
-        "target": targets[0],  # Backward-compatible single-target alias.
+        "target": targets[0] if targets else None,
         "targets": targets,
         "detection": strongest_detection,  # Backward-compatible strongest alias.
         "detections": detections,
         "snr_diagnostics": snr_diagnostics,
         "peaks": [(d.range_bin, d.doppler_bin) for d in detections],
         "cfar_detection_cell_count": int(np.count_nonzero(mask)),
+        "cfar_valid_cut_count": cfar_valid_cut_count(
+            P_RD.shape, cfg, search_mask=search_mask
+        ),
+        "any_false_alarm": bool(detections) if not targets else None,
+        "signal_engine": received.engine_name,
+        "channel_model": cfg.channel_model,
+        "standard_version": cfg.standard_version,
+        "channel_path_metadata": tuple(
+            build_target_channel_realization(cfg, target).paths[0].metadata
+            for target in targets
+        ),
+        "noise_power_per_re": received.noise_power_per_re,
+        "cp_safe_range_m": cp_safe_range_m(cfg),
+        "effective_cp_safe_range_m": effective_cp_safe_range_m(cfg),
+        "hardware_impairments": received.impairment_metadata,
+        "range_search_min_m": cfg.range_search_min_m,
+        "range_search_max_m": cfg.range_search_max_m,
+        "pfa_per_cut": cfg.pfa_per_cut,
+        "pfa_map_target": cfg.pfa_map_target,
         "intermediate_shapes": {
             "X": tuple(X.shape),
             "Y": tuple(Y.shape),
@@ -310,6 +429,10 @@ def run_one_beam_drop(
                 "axes": axes,
             }
         )
+        if received.impairment_intermediates is not None:
+            result["impairment_intermediates"] = (
+                received.impairment_intermediates
+            )
     return result
 
 
@@ -436,12 +559,22 @@ def run_eight_beam_scan(
     targets = _target_tuple(target)
     X = make_qpsk_reference(rng, cfg)
     results: list[dict[str, Any]] = []
-    for beam in build_beams(cfg):
+    beams = build_beams(cfg)
+    impairment_children = np.random.SeedSequence(
+        cfg.hardware.phase_noise_seed
+    ).spawn(len(beams))
+    for beam, impairment_child in zip(beams, impairment_children):
         propagated = tuple(propagate_target(item, beam.cpi_start_s) for item in targets)
         scene: Target | Sequence[Target] = propagated[0] if len(propagated) == 1 else propagated
         results.append(
             run_one_beam_drop(
-                cfg, beam, scene, X, rng, keep_intermediates=keep_intermediates
+                cfg,
+                beam,
+                scene,
+                X,
+                rng,
+                keep_intermediates=keep_intermediates,
+                impairment_rng=np.random.default_rng(impairment_child),
             )
         )
     return results
@@ -450,17 +583,153 @@ def run_eight_beam_scan(
 def evaluate_detection(
     result: dict[str, Any], *, range_gate_m: float = 3.05, velocity_gate_mps: float = 1.17
 ) -> dict[str, bool]:
-    """Evaluate the strongest detection against the first target for v1 sweeps."""
+    """Count a hit when any local CFAR peak lies inside the truth RD gate."""
 
-    detection = result["detection"]
+    detections = result.get("detections", ())
     target = result["target"]
-    if detection is None:
+    if target is None or not detections:
         return {"detected": False, "correct_gate": False}
-    correct = (
+    correct = any(
         abs(detection.range_m - target.range_m) <= range_gate_m
-        and abs(detection.radial_velocity_mps - target.radial_velocity_mps) <= velocity_gate_mps
+        and abs(detection.radial_velocity_mps - target.radial_velocity_mps)
+        <= velocity_gate_mps
+        for detection in detections
     )
-    return {"detected": True, "correct_gate": bool(correct)}
+    return {"detected": bool(detections), "correct_gate": bool(correct)}
+
+
+def wilson_interval(successes: int, trials: int, z_score: float = 1.959963984540054) -> tuple[float, float]:
+    """Return a two-sided Wilson binomial proportion confidence interval."""
+
+    if trials < 1 or not 0 <= successes <= trials:
+        raise ValueError("Wilson interval requires 0 <= successes <= trials and trials > 0")
+    proportion = successes / trials
+    z2 = z_score * z_score
+    denominator = 1.0 + z2 / trials
+    center = (proportion + z2 / (2.0 * trials)) / denominator
+    radius = (
+        z_score
+        * math.sqrt(
+            proportion * (1.0 - proportion) / trials + z2 / (4.0 * trials * trials)
+        )
+        / denominator
+    )
+    return max(0.0, center - radius), min(1.0, center + radius)
+
+
+def estimate_noise_only_pfa(
+    cfg: SimConfig, *, n_trials: int, seed: int
+) -> dict[str, Any]:
+    """Measure empirical ROI map and CUT false alarms with explicit H0 scenes."""
+
+    if n_trials < 1:
+        raise ValueError("n_trials must be positive")
+    validate_config(cfg)
+    beam = next(item for item in build_beams(cfg) if item.beam_id == "H0V1")
+    X = make_qpsk_reference(np.random.default_rng(seed + 1), cfg)
+    trial_seeds = np.random.SeedSequence(seed).spawn(n_trials)
+    impairment_seeds = np.random.SeedSequence(seed + 7919).spawn(n_trials)
+    false_maps = 0
+    false_cuts = 0
+    valid_cuts = 0
+    for child_seed, impairment_seed in zip(trial_seeds, impairment_seeds):
+        rng = np.random.default_rng(child_seed)
+        result = run_one_beam_drop(
+            cfg,
+            beam,
+            (),
+            X,
+            rng,
+            keep_intermediates=False,
+            impairment_rng=np.random.default_rng(impairment_seed),
+        )
+        count = result["cfar_detection_cell_count"]
+        false_maps += int(count > 0)
+        false_cuts += count
+        valid_cuts = result["cfar_valid_cut_count"]
+    confidence_interval = wilson_interval(false_maps, n_trials)
+    empirical_cut = false_cuts / (n_trials * valid_cuts)
+    theoretical_map = 1.0 - (1.0 - cfg.pfa_per_cut) ** valid_cuts
+    return {
+        "signal_engine": cfg.signal_engine,
+        "n_trials": n_trials,
+        "pfa_per_cut_design": cfg.pfa_per_cut,
+        "theoretical_independent_pfa_map": theoretical_map,
+        "empirical_pfa_map": false_maps / n_trials,
+        "map_pfa_confidence_interval": confidence_interval,
+        "empirical_pfa_per_cut": empirical_cut,
+        "false_alarm_maps": false_maps,
+        "false_alarm_cuts": false_cuts,
+        "valid_cuts_per_map": valid_cuts,
+        "cfar_scale_override": cfg.cfar_scale_override,
+    }
+
+
+def calibrate_cfar_scale(
+    cfg: SimConfig,
+    *,
+    n_trials: int,
+    seed: int,
+    pfa_map_target: float | None = None,
+    binary_iterations: int = 48,
+) -> dict[str, Any]:
+    """Calibrate one ROI-wide threshold multiplier from replayed H0 maps."""
+
+    if n_trials < 1 or binary_iterations < 1:
+        raise ValueError("calibration trials and binary_iterations must be positive")
+    target = cfg.pfa_map_target if pfa_map_target is None else pfa_map_target
+    if target is None or not 0.0 < target < 1.0:
+        raise ValueError("pfa_map_target must lie strictly between zero and one")
+    baseline_cfg = replace(cfg, cfar_scale_override=1.0, pfa_map_target=target)
+    validate_config(baseline_cfg)
+    beam = next(item for item in build_beams(baseline_cfg) if item.beam_id == "H0V1")
+    X = make_qpsk_reference(np.random.default_rng(seed + 1), baseline_cfg)
+    trial_seeds = np.random.SeedSequence(seed).spawn(n_trials)
+    impairment_seeds = np.random.SeedSequence(seed + 7919).spawn(n_trials)
+    axes = derived_axes(baseline_cfg)
+    search_mask = range_search_mask(baseline_cfg, axes)
+    map_peak_ratios: list[float] = []
+
+    for child_seed, impairment_seed in zip(trial_seeds, impairment_seeds):
+        received = simulate_received_grid(
+            baseline_cfg,
+            beam,
+            (),
+            X,
+            np.random.default_rng(child_seed),
+            return_components=False,
+            impairment_rng=np.random.default_rng(impairment_seed),
+        )
+        H = estimate_channel(received.Y_active, X)
+        P_RD = make_rd_power(range_doppler_cube(H, baseline_cfg))
+        _, nominal_threshold = ca_cfar_2d(
+            P_RD, baseline_cfg, search_mask=search_mask
+        )
+        valid = np.isfinite(nominal_threshold) & (nominal_threshold > 0.0)
+        ratios = P_RD[valid] / nominal_threshold[valid]
+        map_peak_ratios.append(float(np.max(ratios)) if ratios.size else 0.0)
+
+    ratio_array = np.asarray(map_peak_ratios, dtype=np.float64)
+    lower = 0.0
+    upper = max(1.0, float(np.max(ratio_array)) * 2.0)
+    for _ in range(binary_iterations):
+        midpoint = (lower + upper) / 2.0
+        empirical = float(np.mean(ratio_array > midpoint))
+        if empirical > target:
+            lower = midpoint
+        else:
+            upper = midpoint
+    false_maps = int(np.count_nonzero(ratio_array > upper))
+    return {
+        "signal_engine": cfg.signal_engine,
+        "n_trials": n_trials,
+        "pfa_map_target": target,
+        "recommended_cfar_scale_override": upper,
+        "empirical_pfa_map": false_maps / n_trials,
+        "map_pfa_confidence_interval": wilson_interval(false_maps, n_trials),
+        "binary_iterations": binary_iterations,
+        "seed": seed,
+    }
 
 
 def run_snr_sweep(
@@ -474,22 +743,37 @@ def run_snr_sweep(
     validate_config(cfg)
     beam = next(item for item in build_beams(cfg) if item.beam_id == "H0V1")
     target = make_target(azimuth_deg=beam.az_center_deg, elevation_deg=beam.el_center_deg)
-    noise_only_target = replace(target, azimuth_deg=60.0, elevation_deg=0.0)
     axes = derived_axes(cfg)
     rows: list[dict[str, float | int]] = []
     for snr_index, snr_db in enumerate(snr_grid_db):
         rng = np.random.default_rng(cfg.seed + 1000 + snr_index)
+        impairment_children = np.random.SeedSequence(
+            cfg.hardware.phase_noise_seed + snr_index
+        ).spawn(2 * n_trials)
         correct_count = 0
         exact_bin_count = 0
         noise_false_maps = 0
         noise_false_cuts = 0
-        valid_cuts = cfar_valid_cut_count((cfg.n_range_fft, cfg.n_doppler_fft), cfg)
+        valid_cuts = cfar_valid_cut_count(
+            (cfg.n_range_fft, cfg.n_doppler_fft),
+            cfg,
+            search_mask=range_search_mask(cfg, axes),
+        )
         expected_r = int(np.argmin(np.abs(axes["range_m"] - target.range_m)))
         expected_d = int(np.argmin(np.abs(axes["velocity_mps"] - target.radial_velocity_mps)))
-        for _ in range(n_trials):
+        for trial_index in range(n_trials):
             X = make_qpsk_reference(rng, cfg)
             target_result = run_one_beam_drop(
-                cfg, beam, target, X, rng, snr_in_db=float(snr_db), keep_intermediates=False
+                cfg,
+                beam,
+                target,
+                X,
+                rng,
+                snr_in_db=float(snr_db),
+                keep_intermediates=False,
+                impairment_rng=np.random.default_rng(
+                    impairment_children[2 * trial_index]
+                ),
             )
             correct_count += int(evaluate_detection(target_result)["correct_gate"])
             detection = target_result["detection"]
@@ -498,7 +782,15 @@ def run_snr_sweep(
                     detection.range_bin == expected_r and detection.doppler_bin == expected_d
                 )
             noise_result = run_one_beam_drop(
-                cfg, beam, noise_only_target, X, rng, snr_in_db=float(snr_db), keep_intermediates=False
+                cfg,
+                beam,
+                (),
+                X,
+                rng,
+                keep_intermediates=False,
+                impairment_rng=np.random.default_rng(
+                    impairment_children[2 * trial_index + 1]
+                ),
             )
             false_cut_count = noise_result["cfar_detection_cell_count"]
             noise_false_cuts += false_cut_count

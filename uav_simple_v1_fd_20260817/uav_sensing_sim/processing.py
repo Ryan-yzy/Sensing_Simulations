@@ -30,11 +30,14 @@ DOPPLER_AXIS = 2
 
 
 def estimate_channel(Y: np.ndarray, X: np.ndarray) -> np.ndarray:
-    """Remove known unit-modulus QPSK by H=Y*conj(X), element by element."""
+    """Apply elementwise least squares for an arbitrary nonzero reference grid."""
 
     if Y.ndim != 3 or X.shape != Y.shape[1:]:
         raise ValueError("Y and X dimensions do not follow (rx, subcarrier, slow)")
-    return (Y * np.conj(X)[None, :, :]).astype(np.complex64, copy=False)
+    denominator = np.maximum(np.abs(X) ** 2, np.finfo(np.float32).eps)
+    return (Y * np.conj(X)[None, :, :] / denominator[None, :, :]).astype(
+        np.complex64, copy=False
+    )
 
 
 def processing_window(name: str, size: int) -> np.ndarray:
@@ -106,15 +109,57 @@ def cfar_training_cell_count(cfg: SimConfig) -> int:
     return outer_r * outer_d - protected_r * protected_d
 
 
-def cfar_valid_cut_count(shape: tuple[int, int], cfg: SimConfig) -> int:
-    """Count cells where the complete CA-CFAR training stencil fits in the map."""
+def _cfar_search_mask(
+    shape: tuple[int, int], cfg: SimConfig, search_mask: np.ndarray | None
+) -> np.ndarray:
+    """Combine an optional physical ROI with stencil-valid map boundaries."""
 
+    if search_mask is None:
+        valid = np.ones(shape, dtype=bool)
+    else:
+        supplied = np.asarray(search_mask, dtype=bool)
+        if supplied.shape == (shape[0],):
+            valid = np.broadcast_to(supplied[:, None], shape).copy()
+        elif supplied.shape == shape:
+            valid = supplied.copy()
+        else:
+            raise ValueError("search_mask must have shape (range,) or P_RD.shape")
     r_margin = cfg.train_r + cfg.guard_r
     d_margin = cfg.train_d + cfg.guard_d
-    return max(0, shape[0] - 2 * r_margin) * max(0, shape[1] - 2 * d_margin)
+    valid[:r_margin, :] = False
+    if r_margin:
+        valid[-r_margin:, :] = False
+    valid[:, :d_margin] = False
+    if d_margin:
+        valid[:, -d_margin:] = False
+    return valid
 
 
-def ca_cfar_2d(P_RD: np.ndarray, cfg: SimConfig) -> tuple[np.ndarray, np.ndarray]:
+def cfar_valid_cut_count(
+    shape: tuple[int, int], cfg: SimConfig, search_mask: np.ndarray | None = None
+) -> int:
+    """Count cells where the complete CA-CFAR training stencil fits in the map."""
+
+    if shape[0] <= 2 * (cfg.train_r + cfg.guard_r) or shape[1] <= 2 * (
+        cfg.train_d + cfg.guard_d
+    ):
+        return 0
+    return int(np.count_nonzero(_cfar_search_mask(shape, cfg, search_mask)))
+
+
+def cfar_threshold_factor(cfg: SimConfig) -> float:
+    """Return nominal exponential CA-CFAR alpha times an empirical override."""
+
+    n_train = cfar_training_cell_count(cfg)
+    nominal = n_train * (cfg.pfa_per_cut ** (-1.0 / n_train) - 1.0)
+    return nominal * (1.0 if cfg.cfar_scale_override is None else cfg.cfar_scale_override)
+
+
+def ca_cfar_2d(
+    P_RD: np.ndarray,
+    cfg: SimConfig,
+    search_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Apply power-domain 2-D cell-averaging CFAR.
 
     The threshold factor is ``N_T*(P_FA**(-1/N_T)-1)`` for independent
@@ -138,12 +183,10 @@ def ca_cfar_2d(P_RD: np.ndarray, cfg: SimConfig) -> tuple[np.ndarray, np.ndarray
         raise RuntimeError("CFAR training mask and analytical count disagree")
     training_sum = fftconvolve(P_RD.astype(np.float64, copy=False), kernel, mode="same")
     training_mean = np.maximum(training_sum, 0.0) / n_train
-    threshold_factor = n_train * (cfg.pfa_per_cut ** (-1.0 / n_train) - 1.0)
+    threshold_factor = cfar_threshold_factor(cfg)
     threshold = (threshold_factor * training_mean).astype(np.float32)
-    threshold[:r_margin, :] = np.inf
-    threshold[-r_margin:, :] = np.inf
-    threshold[:, :d_margin] = np.inf
-    threshold[:, -d_margin:] = np.inf
+    valid = _cfar_search_mask(P_RD.shape, cfg, search_mask)
+    threshold[~valid] = np.inf
     return P_RD > threshold, threshold
 
 

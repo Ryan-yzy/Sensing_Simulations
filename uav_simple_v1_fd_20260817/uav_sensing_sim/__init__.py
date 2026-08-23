@@ -3,19 +3,48 @@
 from .config import (
     Beam,
     Detection,
+    HardwareImpairmentConfig,
     PositionMonteCarloConfig,
     SimConfig,
     Target,
+    active_subcarrier_bins,
+    active_subcarrier_indices,
     beam_contains,
     build_beams,
     default_config,
     derived_axes,
+    cp_safe_range_m,
+    cp_samples_for_sensing_symbol,
     ideal_beam_voltage_gain,
+    effective_cp_safe_range_m,
     make_target,
+    minimal_rcs_config,
+    ofdm_sample_rate_hz,
     propagate_target,
+    range_search_mask,
+    sfo_max_timing_drift_samples,
     slow_times_for_beam,
     validate_config,
     validate_position_monte_carlo_config,
+)
+from .ofdm import (
+    add_cp,
+    extract_active_subcarriers,
+    map_active_subcarriers,
+    ofdm_modulate,
+    remove_cp_and_demodulate,
+)
+from .impairments import (
+    FrequencyDomainImpairmentTerms,
+    PhaseNoiseState,
+    TDSymbolImpairmentTerms,
+    apply_td_symbol_impairments,
+    apply_frequency_domain_impairments,
+    frequency_domain_impairment_terms,
+    hardware_impairment_metadata,
+    periodic_linear_resample,
+    td_symbol_impairment_terms,
+    wiener_phase_noise,
 )
 from .monte_carlo import (
     build_position_trial_row,
@@ -26,6 +55,7 @@ from .monte_carlo import (
 )
 from .model import (
     actual_re_snr_db,
+    build_target_channel_realization,
     db_to_linear,
     dbm_to_w,
     make_qpsk_reference,
@@ -49,6 +79,28 @@ from .plotting import (
     save_demo_plots,
     save_scene_plots,
     scene_summary,
+    write_intermediates_npz,
+)
+from .channel.isac38901 import (
+    DEBUG_RCS_DBMS,
+    SMALL_UAV_MODEL1_RCS_DBMS,
+    ChannelProfile,
+    ChannelRealization,
+    MonostaticGeometry,
+    Path,
+    RandomStreams,
+    SPEED_OF_LIGHT_MPS,
+    StandardReference,
+    build_free_space_channel,
+    build_minimal_uma_av_channel,
+    calibration_6ghz_minimal,
+    compute_monostatic_geometry,
+    dbsm_to_square_metres,
+    engineering_4ghz_ofdm,
+    engineering_4ghz_ofdm_standard_rcs,
+    square_metres_to_dbsm,
+    uma_av_los_pathloss_db,
+    uma_av_los_shadow_fading_std_db,
 )
 from .processing import (
     DOPPLER_AXIS,
@@ -59,6 +111,7 @@ from .processing import (
     bins_to_measurement,
     ca_cfar_2d,
     cfar_training_cell_count,
+    cfar_threshold_factor,
     cfar_valid_cut_count,
     detections_from_peaks,
     doppler_process,
@@ -74,7 +127,9 @@ from .processing import (
 )
 from .simulation import (
     associate_detections_to_targets,
+    calibrate_cfar_scale,
     default_multi_targets,
+    estimate_noise_only_pfa,
     evaluate_detection,
     expected_rd_noise_power,
     run_eight_beam_scan,
@@ -82,6 +137,14 @@ from .simulation import (
     run_one_beam_drop,
     run_single_target_demo,
     run_snr_sweep,
+    simulate_received_grid,
+    wilson_interval,
+)
+from .time_channel import (
+    ReceivedGrid,
+    fractional_circular_delay,
+    samplewise_doppler_phase,
+    simulate_td_echo_multi,
 )
 from .cli import build_parser, execute_position_monte_carlo
 

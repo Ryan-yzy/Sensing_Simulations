@@ -1,920 +1,432 @@
-# UAV Frequency-Domain Sensing Simulation
+# Sensing Simulations：3GPP/RAN4 UAV ISAC 仿真仓库
 
-本仓库当前重点维护 `uav_simple_v1_fd_20260817/` 下的 **UAV-Simple-v3 频域感知仿真**。该仿真从一个尽量清晰、可验证的物理基线出发：使用频域 OFDM 感知信号、单站雷达方程和热噪声建立回波，在每个波束内独立完成距离–多普勒处理、非相干阵元功率合并、二维 CA-CFAR，并仅在检出的距离–多普勒 bin 上执行二维角度估计。
+本仓库用于构建、验证和比较面向 UAV 感知的 ISAC（Integrated Sensing and Communication）物理层仿真基线。代码重点覆盖 UAV 目标信道、OFDM 回波、距离–多普勒处理、阵列测角、CA-CFAR 检测、Monte Carlo 统计以及接收机硬件非理想。
 
-当前目标不是一次性加入复杂信道、杂波、邻频干扰、RF 非理想和高阶跟踪，而是先保证 **物理链路、数组维度、FFT 符号、SNR 定义、CFAR 和角度估计之间的关系清楚且可验证**。
+仓库中同时保留两套相关但定位不同的实现：
 
----
+1. `src/zte_isac_sim/`：以 RAN4 提案参数、参考 CDF 校准和单基站单扇区跟踪检测为主的可安装 Python 包；
+2. `uav_simple_v1_fd_20260817/`：当前重点维护的 UAV-Simple-v7，包含时域 OFDM、双版本 UAV 信道、位置 Monte Carlo、硬件非理想和更完整的端到端检测链。
 
-## 1. 当前代码在哪里
+这两套实现共享许多物理概念，但配置、输出和校准口径不同。使用结果前应先确认自己运行的是哪一套入口、哪一个信道 profile，以及结果属于标准大尺度校准还是工程波形实验。
 
-主代码全部位于：
+## 1. 项目状态概览
+
+| 子项目 | 主要位置 | 当前定位 | 主要入口 |
+|---|---|---|---|
+| RAN4/reference baseline | `src/zte_isac_sim/` | R4-2611910 参考校准、UMa-AV 大尺度传播、单扇区跟踪检测 | `zte-isac-sim` |
+| UAV-Simple-v7 | `uav_simple_v1_fd_20260817/` | 单/多 UAV 点目标、FD/TD OFDM、双信道版本、CA-CFAR、二维测角和 Monte Carlo | `single_target_fd.py` |
+
+当前主要开发工作位于 `uav_simple_v1_fd_20260817/`。根包仍保留用于提案参数回归、参考 CDF 对照以及单扇区跟踪阶段实验。
+
+### 当前已实现
+
+- UMa-AV LOS 概率、路径损耗、阴影衰落和目标耦合损耗；
+- 自由空间单站雷达方程与 TR 38.901 Rel-19 最简固定 RCS UAV 信道；
+- 4 GHz 工程 OFDM 与 6 GHz 标准大尺度 profile 分离；
+- 频域参考回波和显式 IFFT/CP/时域传播/FFT 接收链；
+- 分数时延、连续逐采样 Doppler 和 CP 安全范围检查；
+- 接收机 CFO、残余 SFO、Wiener 相位噪声以及 FD 快速近似；
+- 单目标、多目标、八波束扫描和目标位置 Monte Carlo；
+- 距离–多普勒处理、阵元非相干功率合并、二维 CA-CFAR；
+- 检出 bin 上使用原始复阵列数据进行二维 Bartlett 方位角/俯仰角估计；
+- H0/H1、经验 `P_FA,cut`、`P_FA,map`、Wilson 区间以及 CFAR 比例标定；
+- 固定根种子、分离随机流和可回放的 trial/metadata 输出。
+
+### 仍未宣称完成
+
+- TR 38.901 Clause 7.9.6.2 的完整簇/射线级 UAV 快衰落校准；
+- 随机/角度相关 RCS、UAV 姿态变化、旋翼微多普勒和扩展目标；
+- LOS–NLOS、NLOS–LOS、NLOS–NLOS 目标相关多径；
+- 三参考点背景信道、Type-2 EO、遮挡和空间一致性；
+- 19 站点、3 扇区、最佳 4 个 STX/SRX 对的官方完整校准流程；
+- 面向极低虚警率结论的大规模生产级 Monte Carlo 数据集。
+
+## 2. 仓库结构
 
 ```text
-uav_simple_v1_fd_20260817/
+Sensing_simulations/
+├─ README.md                         # 本文件：仓库级说明
+├─ pyproject.toml                    # zte_isac_sim 安装、依赖和 pytest 配置
+├─ configs/                          # 根包的参考校准和跟踪检测 YAML
+├─ reference/                        # 已提取并版本化的参考 CDF CSV
+├─ scripts/                          # 参考数据提取工具
+├─ src/zte_isac_sim/                 # RAN4/reference Python 包
+│  ├─ config.py                      # YAML 数据类、校验和配置加载
+│  ├─ propagation.py                 # UMa-AV、RCS、天线和空间响应
+│  ├─ waveform.py                    # OFDM 网格、回波、噪声和波束形成
+│  ├─ detection.py                   # RD、CFAR、聚类和角度诊断
+│  ├─ simulation.py                  # 校准、快照和 Monte Carlo
+│  └─ cli.py                         # zte-isac-sim 命令行入口
+├─ tests/                            # 根包回归测试
+├─ docs/
+│  ├─ source_analysis/               # 提案参数证据和限制说明
+│  ├─ recommendations/               # 单扇区跟踪基线设计建议
+│  └─ superpowers/plans/             # 版本化实施计划
+└─ uav_simple_v1_fd_20260817/
+   ├─ README.md                      # UAV-Simple-v7 详细说明
+   ├─ TR38901_UAV_parameter_registry.md
+   ├─ SNR定义与选择说明.md
+   ├─ 执行情况汇报.md
+   ├─ single_target_fd.py            # 兼容入口
+   ├─ tests/                         # UAV-Simple 单元/集成测试
+   └─ uav_sensing_sim/
+      ├─ config.py                   # 波形、阵列、信道、CFAR 和硬件配置
+      ├─ channel/isac38901/          # 双版本 UAV 信道和 Path 接口
+      ├─ ofdm.py                     # 子载波映射、unitary IFFT/FFT 和 CP
+      ├─ time_channel.py             # TD 分数延迟、连续 Doppler 和 AWGN
+      ├─ impairments.py              # CFO、SFO 和 Wiener 相位噪声
+      ├─ model.py                    # FD oracle、链路功率和阵列响应
+      ├─ processing.py               # RD、CFAR、峰值和二维测角
+      ├─ monte_carlo.py              # 位置/H0/H1 随机试验
+      ├─ simulation.py               # 场景编排和统计指标
+      ├─ plotting.py                 # PNG、CSV、JSON 和 NPZ 输出
+      └─ cli.py                      # demo/multi/scan/sweep/mc-position/all
 ```
 
-目录结构如下：
+`sources/`、`outputs/`、虚拟环境、缓存和本地编辑器配置不属于可复现源码，已由 `.gitignore` 排除。
 
-```text
-uav_simple_v1_fd_20260817/
-├─ README.md
-├─ SNR定义与选择说明.md
-├─ 执行情况汇报.md
-├─ single_target_fd.py
-├─ tests/
-│  ├─ test_single_target_fd.py
-│  ├─ test_multitarget_and_snr.py
-│  └─ test_physical_link_and_elevation.py
-└─ uav_sensing_sim/
-   ├─ __init__.py
-   ├─ cli.py
-   ├─ config.py
-   ├─ model.py
-   ├─ processing.py
-   ├─ simulation.py
-   └─ plotting.py
-```
+## 3. 环境与安装
 
-其中真正需要理解的核心代码只有五个文件：
+### 3.1 系统要求
 
-```text
-config.py
-model.py
-processing.py
-simulation.py
-cli.py
-```
+- Python 3.10 或更高版本；
+- Windows PowerShell、Linux shell 或兼容终端；
+- NumPy、SciPy、Matplotlib、PyYAML、openpyxl 和 pytest。
 
-`plotting.py` 主要负责结果输出，`__init__.py` 主要负责公共 API 导出，`single_target_fd.py` 则只是为了兼容旧命令保留的薄入口。
+虽然早期 `pyproject.toml` 元数据保留了更低的 Python 声明，当前代码使用了 `list[...]`、`tuple[...]` 和 `X | None` 等现代类型语法，实际建议使用 Python 3.10+。
 
----
+### 3.2 创建虚拟环境并安装根包
 
-## 2. 代码入口在哪里
-
-### 2.1 用户运行入口：`single_target_fd.py`
-
-最直观的运行方式是：
+从仓库根目录执行：
 
 ```powershell
-python uav_simple_v1_fd_20260817/single_target_fd.py demo
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e .
+python -m pip install pytest
 ```
 
-或者：
+安装完成后会注册：
+
+```text
+zte-isac-sim
+```
+
+UAV-Simple 使用目录内的独立入口，不需要把 `uav_sensing_sim` 额外安装到全局环境。
+
+## 4. 快速开始
+
+### 4.1 根包：参考 CDF 校准
 
 ```powershell
-python uav_simple_v1_fd_20260817/single_target_fd.py all `
-  --output-dir uav_simple_v1_fd_20260817/outputs
+zte-isac-sim calibrate-reference `
+  --config configs/r4_2611910_reference.yaml `
+  --reference reference/r4_2611910_monostatic_cdfs.csv `
+  --output-dir outputs
 ```
-
-但是需要特别注意：
-
-> `single_target_fd.py` 本身几乎没有仿真逻辑。
-
-它只是：
-
-```text
-single_target_fd.py
-        │
-        └──> uav_sensing_sim.cli.main()
-```
-
-因此如果目的是**阅读代码和理解算法**，不建议从 `single_target_fd.py` 深挖。
-
-### 2.2 真正的程序入口：`uav_sensing_sim/cli.py`
-
-`cli.py` 提供五个命令：
-
-```text
-demo
-multi
-scan
-sweep
-all
-```
-
-对应关系为：
-
-```text
-demo
-  └── run_single_target_demo()
-
-multi
-  └── run_multi_target_demo()
-
-scan
-  └── run_eight_beam_scan()
-
-sweep
-  └── run_snr_sweep()
-
-all
-  ├── run_single_target_demo()
-  ├── run_eight_beam_scan()
-  └── run_snr_sweep()
-```
-
-因此从程序执行角度，最重要的调用路径是：
-
-```text
-single_target_fd.py
-        │
-        ▼
-cli.main()
-        │
-        ▼
-run_single_target_demo()
-        │
-        ▼
-run_one_beam_drop()
-```
-
-其中 **`run_one_beam_drop()` 是整套仿真最核心的单波束端到端入口**。
-
----
-
-## 3. 一次完整仿真到底做了什么
-
-以默认单目标 `demo` 为例，代码执行链可以概括为：
-
-```text
-default_config()
-        │
-        ▼
-build_beams()
-        │
-        ▼
-选择 H0V1 波束
-        │
-        ▼
-make_target()
-        │
-        ▼
-make_qpsk_reference()
-        │
-        ▼
-run_one_beam_drop()
-        │
-        ├── simulate_fd_echo_multi()
-        │       │
-        │       ├── 雷达方程 / SNR 控制得到目标幅度
-        │       ├── 距离 -> 跨子载波时延相位
-        │       ├── 速度 -> 慢时间 Doppler 相位
-        │       ├── 方位/俯仰 -> UPA 空间相位
-        │       ├── 发射波束增益
-        │       └── 叠加复高斯热噪声
-        │
-        ├── estimate_channel()
-        │
-        ├── range_doppler_cube()
-        │       ├── range_process()
-        │       └── doppler_process()
-        │
-        ├── make_rd_power()
-        │       └── mean(|RD|^2, receive element)
-        │
-        ├── ca_cfar_2d()
-        │
-        ├── extract_local_peaks()
-        │
-        ├── detections_from_peaks()
-        │       └── estimate_angles_bartlett()
-        │
-        └── _build_snr_diagnostics()
-```
-
-这个调用链基本就是整个工程的骨架。
-
----
-
-## 4. 信号处理链
-
-### 4.1 频域接收数据
-
-已知 QPSK 感知参考信号记为：
-
-```text
-X[k,m]
-```
-
-其中：
-
-- `k`：子载波；
-- `m`：慢时间采样。
-
-接收数据保留接收阵元维度：
-
-```text
-Y[p,k,m]
-```
-
-代码中的维度固定为：
-
-```text
-X    : (subcarrier, slow_time)
-Y/H  : (rx_element, subcarrier, slow_time)
-RD   : (rx_element, range_bin, doppler_bin)
-P_RD : (range_bin, doppler_bin)
-```
-
-默认接收阵列为 `2 × 4 UPA`，因此：
-
-```text
-n_rx = 8
-```
-
-### 4.2 去调制 / 信道估计
-
-由于 QPSK 参考信号模长为 1，代码直接执行：
-
-```text
-H[p,k,m] = Y[p,k,m] X*[k,m]
-```
-
-对应函数：
-
-```python
-estimate_channel()
-```
-
-这里可以理解为最简单的频域 LS 信道估计。
-
-### 4.3 距离处理
-
-对每个阵元、每个慢时间样本，沿子载波维执行：
-
-```text
-window
-  -> frequency-grid zero padding
-  -> IFFT
-```
-
-对应：
-
-```python
-range_process()
-```
-
-目标距离通过频域回波中的两程时延相位：
-
-```text
-exp(-j 2π f_k τ)
-```
-
-体现，其中：
-
-```text
-τ = 2R/c
-```
-
-### 4.4 Doppler 处理
-
-在距离处理之后沿慢时间维执行：
-
-```text
-window
-  -> Doppler FFT
-  -> fftshift
-```
-
-对应：
-
-```python
-doppler_process()
-```
-
-完整复数 RD cube 为：
-
-```text
-RD[p,r,d]
-```
-
-这里仍保留每个接收阵元的复数相位，因此后续仍然可以测角。
-
-### 4.5 非相干阵元功率合并
-
-CFAR 之前不做接收波束相干合并，而是计算：
-
-```text
-P_RD[r,d] = mean_p |RD[p,r,d]|²
-```
-
-对应：
-
-```python
-make_rd_power()
-```
-
-这一步非常关键：
-
-- CFAR 只处理一个二维 `range × Doppler` 功率图；
-- 不需要对每个阵元分别运行 CFAR；
-- 但原始复数 `RD[p,r,d]` 并没有被删除；
-- 因而检出后仍可从对应 RD bin 提取阵列空间快照。
-
-### 4.6 CA-CFAR
-
-对 `P_RD` 运行二维 Cell-Averaging CFAR：
-
-```python
-ca_cfar_2d()
-```
-
-理论阈值系数为：
-
-```text
-alpha = N_T (P_FA^(-1/N_T) - 1)
-```
-
-其中 `N_T` 是训练单元数量。
-
-之后：
-
-```python
-extract_local_peaks()
-```
-
-只保留超过 CFAR 阈值的 `3 × 3` 局部峰值，避免一个目标主瓣产生大量重复检测。
-
-### 4.7 检出后二维测角
-
-CFAR 输出一个检测 bin：
-
-```text
-(r_hat, d_hat)
-```
-
-然后回到保存的复数 RD cube：
-
-```text
-z[p] = RD[p, r_hat, d_hat]
-```
-
-对应：
-
-```python
-extract_spatial_snapshot()
-```
-
-之后使用二维 Bartlett 匹配扫描：
-
-```python
-estimate_angles_bartlett()
-```
-
-最终每个 Detection 包含：
-
-```text
-range
-radial velocity
-azimuth
- elevation
-power
-beam_id
-```
-
-因此当前接收链的准确顺序是：
-
-```text
-频域接收信号
-    ↓
-逐阵元信道估计
-    ↓
-逐阵元距离 IFFT
-    ↓
-逐阵元 Doppler FFT
-    ↓
-保留复数 RD cube
-    ↓
-阵元维非相干功率平均
-    ↓
-单张二维 RD 功率图
-    ↓
-2D CA-CFAR
-    ↓
-局部峰值提取
-    ↓
-在检出的 RD bin 提取阵列空间快照
-    ↓
-2D Bartlett 方位角 + 俯仰角估计
-```
-
----
-
-## 5. 各个核心文件负责什么
-
-### 5.1 `config.py`：所有物理假设的源头
-
-这是建议首先阅读的文件。
-
-主要定义：
-
-```text
-SimConfig
-Beam
-Target
-Detection
-```
-
-以及：
-
-```text
-default_config()
-validate_config()
-derived_axes()
-build_beams()
-slow_times_for_beam()
-ideal_beam_voltage_gain()
-make_target()
-propagate_target()
-```
-
-当前默认关键参数包括：
-
-- `fc = 4 GHz`；
-- `SCS = 30 kHz`；
-- `273 PRB = 3276` 个连续子载波；
-- 距离 IFFT：`4096` 点；
-- 每波束：`128 slots`；
-- 每 slot 两个感知慢时间采样，共 `256` 点；
-- Doppler FFT：`256` 点；
-- 接收阵列：`2 × 4 UPA`；
-- 水平间距：`0.5 λ`；
-- 垂直间距：`0.8 λ`；
-- 水平波束中心：`-15° / +15°`；
-- 垂直波束中心：`12° / 34° / 56° / 78°`；
-- 共 `2 × 4 = 8` 个波束。
-
-`config.py` 还定义了整个工程的符号约定：
-
-```text
-+x : 基站 boresight
-+y : 正方位角方向
-+z : 向上
-正 radial velocity : 目标靠近基站
-正 velocity -> 正 Doppler
-```
-
-理解这些约定之后再读 FFT 和测角代码，会容易很多。
-
----
-
-### 5.2 `model.py`：回答“接收到了什么”
-
-`model.py` 是物理信号模型。
-
-最重要的几个函数是：
-
-```python
-make_qpsk_reference()
-reference_received_power_w()
-thermal_noise_power_per_re_w()
-rx_upa_steering()
-simulate_target_component()
-simulate_fd_echo_multi()
-```
-
-单个目标回波可以概括为：
-
-```text
-Y_i[p,k,m]
- = alpha_i
- × g_beam,i
- × a_p(theta_i, phi_i)
- × X[k,m]
- × exp(-j 2π f_k tau_i)
- × exp(+j 2π f_D,i t_m)
-```
-
-多个目标在**复电压域**相加：
-
-```text
-Y = sum_i Y_i + W
-```
-
-而不是把各目标功率直接相加。
-
-默认 `amplitude_mode = radar_equation`，因此目标幅度来自单站雷达方程；另有：
-
-```text
-amplitude_mode = snr_controlled
-```
-
-用于 SNR sweep 和单元测试。
-
-这个文件最值得检查的三个物理问题是：
-
-1. 发射总功率如何换算到单个 occupied RE；
-2. `k T F Δf` 如何形成每阵元每 RE 热噪声；
-3. 距离、Doppler、二维角度如何分别进入频率、时间和空间相位。
-
----
-
-### 5.3 `processing.py`：回答“接收信号怎么处理”
-
-这是整个接收机算法的核心。
-
-建议重点按以下顺序阅读：
-
-```text
-estimate_channel()
-    ↓
-range_process()
-    ↓
-doppler_process()
-    ↓
-range_doppler_cube()
-    ↓
-make_rd_power()
-    ↓
-ca_cfar_2d()
-    ↓
-extract_local_peaks()
-    ↓
-extract_spatial_snapshot()
-    ↓
-estimate_angles_bartlett()
-    ↓
-detections_from_peaks()
-```
-
-这个文件中最重要的设计决定是：
-
-> **在 CFAR 前只对阵元功率做非相干平均，不对复数阵列数据做相干合并。**
-
-因此检测和测角是自然衔接的：
-
-```text
-检测使用 P_RD
-测角使用 RD
-```
-
-而不是为了测角重新生成数据。
-
----
-
-### 5.4 `simulation.py`：整个仿真的中枢
-
-如果只选择一个文件理解“这个仿真究竟怎么跑”，应该读 `simulation.py`。
-
-其中最核心的是：
-
-```python
-run_one_beam_drop()
-```
-
-它把模型和处理算法串起来：
-
-```text
-生成回波
- -> 信道估计
- -> RD cube
- -> 非相干功率图
- -> CFAR
- -> 峰值
- -> 测角
- -> SNR/SINR/CFAR 诊断
-```
-
-在它之上是几个不同场景封装：
-
-```python
-run_single_target_demo()
-run_multi_target_demo()
-run_eight_beam_scan()
-run_snr_sweep()
-```
-
-其中：
-
-#### `run_single_target_demo()`
-
-固定选择 `H0V1`，运行默认单目标，是最简单的调试入口。
-
-#### `run_multi_target_demo()`
-
-在同一个波束中放置两个可分辨目标，对所有 CFAR 峰分别测角，然后使用：
-
-```python
-associate_detections_to_targets()
-```
-
-通过距离/速度 gate + Hungarian assignment 完成一对一关联。
-
-#### `run_eight_beam_scan()`
-
-按照：
-
-```text
-H0V0
-H0V1
-H0V2
-H0V3
-H1V0
-H1V1
-H1V2
-H1V3
-```
-
-依次运行八个波束。
-
-每个波束都独立执行完整的：
-
-```text
-回波生成 -> RD -> CFAR -> 测角
-```
-
-当前**不进行跨波束相干积累**。
-
-#### `run_snr_sweep()`
-
-把配置切换到：
-
-```text
-amplitude_mode = snr_controlled
-```
-
-重复运行目标存在和 noise-only 场景，用于检查：
-
-```text
-Pd
-correct-bin rate
-noise false-map rate
-empirical Pfa per CUT
-```
-
-当前 sweep 更接近功能/趋势验证，而不是最终大样本统计仿真。
-
----
-
-### 5.5 `cli.py`：场景选择与文件输出入口
-
-`cli.py` 不负责核心算法，只决定“运行哪一种 simulation”。
-
-因此理解完 `simulation.py` 后再看它即可。
-
-最关键的是：
-
-```python
-main()
-```
-
-以及：
-
-```python
-execute_all()
-execute_multi()
-```
-
-它们负责将结果交给 `plotting.py` 保存为 PNG / CSV / JSON。
-
----
-
-### 5.6 `plotting.py`：结果可视化和序列化
 
 主要输出：
 
-```text
-Range-Doppler power map
-CFAR mask
-2D Bartlett angle spectrum
-JSON summary
-CSV scan/sweep result
-```
+- `outputs/calibrate-reference/metadata.json`；
+- `outputs/calibrate-reference/cdfs.csv`；
+- `outputs/calibrate-reference/calibration_cdfs.png`。
 
-它不会改变主要检测结果，因此在理解算法时可以最后阅读。
+该入口用于对比一程路径损耗和理想波束目标耦合损耗的经验 CDF。参考 CSV 只保留可明确解释的曲线和百分位点，来源证据与异常说明见 `docs/source_analysis/R4-2611910-settings.md`。
 
----
-
-## 6. 推荐阅读顺序
-
-如果目的是**真正理解并继续修改这套代码**，推荐按照下面顺序，而不是按照程序 import 顺序阅读。
-
-### 第一遍：先理解系统模型
-
-```text
-1. config.py
-2. model.py
-3. processing.py
-4. simulation.py
-5. cli.py
-6. plotting.py
-```
-
-原因是：
-
-```text
-config.py      告诉你“系统是什么”
-model.py       告诉你“接收到了什么”
-processing.py  告诉你“怎么处理”
-simulation.py  告诉你“怎么把整个链路串起来”
-cli.py         告诉你“用户怎么调用”
-plotting.py    告诉你“结果怎么展示”
-```
-
-### 第二遍：沿一个单目标运行链跟代码
-
-重点只跟下面这一条：
-
-```text
-cli.main()
-  ↓
-run_single_target_demo()
-  ↓
-run_one_beam_drop()
-  ↓
-simulate_fd_echo_multi()
-  ↓
-estimate_channel()
-  ↓
-range_doppler_cube()
-  ↓
-make_rd_power()
-  ↓
-ca_cfar_2d()
-  ↓
-extract_local_peaks()
-  ↓
-detections_from_peaks()
-  ↓
-estimate_angles_bartlett()
-```
-
-如果这条链完全理解，整个单目标仿真基本就理解了。
-
-### 第三遍：再读扩展功能
-
-按照：
-
-```text
-run_multi_target_demo()
-  ↓
-associate_detections_to_targets()
-
-run_eight_beam_scan()
-
-run_snr_sweep()
-```
-
-理解多目标、跨波束扫描和统计评估。
-
-### 第四遍：最后读测试
-
-推荐：
-
-```text
-test_single_target_fd.py
-    ↓
-test_physical_link_and_elevation.py
-    ↓
-test_multitarget_and_snr.py
-```
-
-测试文件实际上是很好的“设计约束说明”：它们能帮助确认作者希望哪些物理量、符号、维度和结果长期保持不变。
-
----
-
-## 7. 推荐的调试入口
-
-### 7.1 调信号处理：只跑单目标
+### 4.2 根包：单扇区跟踪快照
 
 ```powershell
-python uav_simple_v1_fd_20260817/single_target_fd.py demo `
-  --output-dir uav_simple_v1_fd_20260817/outputs
+zte-isac-sim snapshot `
+  --config configs/single_sector_tracking_detection.yaml `
+  --range-m 150 `
+  --velocity-mps 20 `
+  --target-azimuth-deg 0 `
+  --target-elevation-deg 5 `
+  --output-dir outputs
 ```
 
-优先观察：
+该流程生成单目标回波、固定跟踪波束接收、距离–多普勒图、CA-CFAR 和匹配检测结果。
 
-```text
-demo_range_doppler.png
-demo_cfar.png
-demo_angle_spectrum.png
-demo_summary.json
-```
-
-### 7.2 调多目标
+### 4.3 根包：检测性能扫描
 
 ```powershell
-python uav_simple_v1_fd_20260817/single_target_fd.py multi `
-  --output-dir uav_simple_v1_fd_20260817/outputs
+zte-isac-sim sweep `
+  --config configs/single_sector_tracking_detection.yaml `
+  --snr-db-per-port-at-beam-center=-10:20:5 `
+  --extra-noise-degradation-db=0:12:3 `
+  --trials 20 `
+  --output-dir outputs
 ```
 
-### 7.3 调波束扫描
+输出包括 `Pd`、`Pmiss`、目标图/空图虚警概率、置信界、检测簇统计和发射相对增益 CDF。默认小样本只能用于功能冒烟和趋势检查，不能直接作为严格 KPI 结论。
+
+### 4.4 UAV-Simple：默认单目标 TD-OFDM
 
 ```powershell
-python uav_simple_v1_fd_20260817/single_target_fd.py scan `
-  --output-dir uav_simple_v1_fd_20260817/outputs
+python uav_simple_v1_fd_20260817\single_target_fd.py demo `
+  --engine td-ofdm `
+  --output-dir uav_simple_v1_fd_20260817\outputs
 ```
 
-### 7.4 调检测概率和虚警
+默认链路显式执行：
+
+```text
+QPSK active grid
+  -> active-subcarrier mapping
+  -> unitary IFFT
+  -> CP
+  -> fractional delay + samplewise Doppler
+  -> AWGN / optional receiver impairments
+  -> CP removal + FFT
+  -> LS channel estimation
+  -> range IFFT + Doppler FFT
+  -> noncoherent receive-element power combine
+  -> 2D CA-CFAR + local peaks
+  -> complex-array snapshot + 2D Bartlett angle estimate
+```
+
+### 4.5 UAV-Simple：多目标与八波束扫描
 
 ```powershell
-python uav_simple_v1_fd_20260817/single_target_fd.py sweep `
-  --snr-grid-db=-45,-42,-40,-38 `
-  --sweep-trials 4
+python uav_simple_v1_fd_20260817\single_target_fd.py multi
+python uav_simple_v1_fd_20260817\single_target_fd.py scan
 ```
 
-正式研究 Pd/Pfa 时应显著增加 Monte Carlo 次数；默认值主要用于 smoke test。
+多目标在复电压域叠加，检测后通过距离/速度 gate 和 Hungarian assignment 做一对一关联。八波束按照 `H0V0` 至 `H1V3` 独立处理，当前不跨波束做相干积累。
 
----
-
-## 8. SNR / SINR 在代码中的位置
-
-当前代码同时区分了多个处理阶段的 SNR。
-
-主要诊断在：
-
-```python
-simulation.py::_build_snr_diagnostics()
-```
-
-输出包括：
-
-```text
-SNR_RE_ref
-SNR_RE_beam
-SNR_RD
-SINR_RD
-Gamma_CFAR
-```
-
-其中可以粗略理解为：
-
-```text
-SNR_RE_ref
-  │  物理链路 / RCS / 热噪声
-  ▼
-SNR_RE_beam
-  │  发射波束增益
-  ▼
-距离 + Doppler 相干处理
-  ▼
-SNR_RD
-  │  若存在其他目标泄漏
-  ▼
-SINR_RD
-  │
-  ▼
-CFAR CUT / background
-  ▼
-Gamma_CFAR
-```
-
-详细公式和定义见：
-
-```text
-uav_simple_v1_fd_20260817/SNR定义与选择说明.md
-```
-
----
-
-## 9. 测试
-
-从仓库根目录运行：
+### 4.6 UAV-Simple：位置 Monte Carlo
 
 ```powershell
-python -m pytest uav_simple_v1_fd_20260817/tests -q
+python uav_simple_v1_fd_20260817\single_target_fd.py mc-position `
+  --trials 100 `
+  --noise-only-trials 100 `
+  --mc-seed 20260818 `
+  --waveform-seed 20260819 `
+  --range-min 50 `
+  --range-max 250 `
+  --fixed-velocity 15 `
+  --fixed-rcs-dbsm -12.81 `
+  --output-dir uav_simple_v1_fd_20260817\outputs
 ```
 
-当前测试分成三组：
+位置、阴影衰落预留流、RCS 预留流和噪声使用可分离随机源。增加噪声 trial 数不会重排已有目标位置。使用 `--statistics-only` 可只保留汇总结果，避免生成较大的逐 trial 文件。
+
+### 4.7 UAV-Simple：硬件非理想
+
+```powershell
+python uav_simple_v1_fd_20260817\single_target_fd.py demo `
+  --engine td-ofdm `
+  --hardware-impairments `
+  --cfo-hz 100 `
+  --sfo-ppm 0.5 `
+  --phase-noise-linewidth-hz 20 `
+  --phase-noise-seed 20260823
+```
+
+- 正 CFO 与“目标接近基站”的正 Doppler 同方向；
+- SFO 在 CPI 第一个感知符号完成定时对齐后累积；
+- Wiener 相位噪声在 CPI 内连续，并使用同一接收 LO 轨迹作用于全部阵元；
+- 打开 SFO 后，有效 CP 安全距离会扣除最大采样时钟漂移预算。
+
+`--save-intermediates` 会保存 X/Y/H/RD/CFAR 和硬件中间量，文件可能达到数百 MB，仅建议用于单次诊断。
+
+## 5. UAV 双版本信道
+
+UAV-Simple-v7 通过 `SimConfig.channel_model` 明确选择两种目标信道。
+
+| 版本 | 选择值 | 传播与 RCS | 典型用途 |
+|---|---|---|---|
+| 之前版本 | `legacy_free_space` | 目标自身 `rcs_dbsm` + 自由空间单站雷达方程 | 保持原有工程仿真和测试可复现 |
+| Rel-19 最简版本 | `tr38901_uma_av_fixed_rcs` | UMa-AV 高空 LOS PL + 固定 Model-1 −12.81 dBsm + 单基地共享 SF | 6 GHz 标准锚点和 4 GHz 工程接入 |
+
+命名 profile 包括：
+
+| Profile | 频率 | RCS | 天线口径 | 说明 |
+|---|---:|---:|---|---|
+| `calibration_6ghz_minimal` | 6 GHz | −12.81 dBsm | 各向同性 | 标准大尺度锚点，56 dBm、100 MHz、NF 5 dB |
+| `engineering_4ghz_ofdm_debug_rcs` | 4 GHz | 0 dBsm（1 m²） | 理想波束 | 功率、时延和 RD 调试 |
+| `engineering_4ghz_ofdm_standard_rcs` | 4 GHz | −12.81 dBsm | 理想波束 | 工程端到端固定 UAV RCS |
+
+最简 UMa-AV 目标耦合损耗为：
 
 ```text
-test_single_target_fd.py
-  单目标、FFT、CFAR、基础角度估计和维度
-
-test_physical_link_and_elevation.py
-  雷达方程、热噪声、RCS、物理 SNR 和二维俯仰测角
-
-test_multitarget_and_snr.py
-  多目标、目标关联以及多级 SNR/SINR 诊断
+PL = 28 + 22 log10(d3D[m]) + 20 log10(fc[GHz])
+L_target = 2 PL + 10 log10(lambda² / 4pi) - RCS_dBsm + 2 SF
+G_target = 10^(-L_target/10)
+delay = 2 R / c
+Doppler = 2 v_r / lambda
 ```
 
----
-
-## 10. 当前模型边界
-
-当前版本有意保留以下简化：
-
-- 频域 post-FFT OFDM 回波模型；
-- 暂不显式生成时域 OFDM 和 CP；
-- 不考虑符号内 Doppler 引起的 ICI；
-- 单站点目标模型；
-- 暂无杂波和多径；
-- 暂无真实邻频干扰波形；
-- 暂无 ACLR / ACS / ACIR / blocking / RF 非线性；
-- 不使用 comb-4；
-- 不跨波束相干积累；
-- 当前二维 Bartlett 假设一个 RD bin 内只有一个主导空间目标；
-- 零填充只细化显示栅格，不提高物理分辨率。
-
-这套代码更适合作为后续复杂仿真的**物理与算法基线**。增加新机制时，建议始终保持以下分层：
+当前数值锚点为 6 GHz、BS 高度 25 m、UAV 高度 200 m、水平距离 200 m、SF=0 dB、RCS=−12.81 dBsm：
 
 ```text
-config.py      增加参数和物理假设
-model.py       增加信号 / 信道 / 干扰
-processing.py  增加接收算法
-simulation.py  增加场景和评估流程
-plotting.py    增加结果展示
+d3D = 265.7536 m
+PL = 96.9016 dB
+L_target = 169.5944 dB
 ```
 
-这样可以避免把物理模型、接收算法和 Monte Carlo 场景混在同一个文件中。
+每条 `Path` 使用 SI 单位，记录 delay、Doppler、复增益、AoD/AoA、目标/SPST 标识以及 PL、SF、RCS、profile 和相位口径。`complex_gain` 不重复包含载波传播相位。
+
+完整参数来源和实现状态见：
+
+- `uav_simple_v1_fd_20260817/TR38901_UAV_parameter_registry.md`；
+- `uav_simple_v1_fd_20260817/README.md`。
+
+## 6. 波形、阵列和检测默认值
+
+UAV-Simple 默认工程配置：
+
+| 参数 | 默认值 |
+|---|---:|
+| 载频 | 4 GHz |
+| 子载波间隔 | 30 kHz |
+| PRB / 有效子载波 | 273 / 3276 |
+| OFDM FFT / 距离显示 FFT | 4096 / 4096 |
+| normal CP | 288/352 samples |
+| 每波束慢时间点 | 256 |
+| Doppler FFT | 256 |
+| 接收阵列 | 2 × 4 UPA |
+| 水平/垂直间距 | 0.5λ / 0.8λ |
+| 发射水平波束 | −15°、+15°，约 30° HPBW |
+| 发射垂直波束 | 12°、34°、56°、78° |
+| 默认总发射功率 | 37 dBm |
+| 噪声系数 | 5 dB |
+| 默认信号引擎 | `td_ofdm` |
+
+功率口径：
+
+- `tx_power_dbm` 是全部有效子载波上的总发射功率；
+- 目标总接收功率只除以 `n_sc` 一次，得到每个 occupied RE 的参考复电压；
+- 物理模式下每阵元每 RE 复噪声功率为 `k T F Δf`；
+- 接收阵列增益、距离处理增益和 Doppler 处理增益不提前混入参考输入 SNR；
+- CFAR 前使用 `mean_p |RD[p,r,d]|²` 做阵元非相干功率合并，测角仍使用对应 bin 的原始复阵列快照。
+
+## 7. 配置与数据来源
+
+### 根包配置
+
+- `configs/r4_2611910_reference.yaml`：参考 CDF 校准；
+- `configs/r4_2611910_baseline.yaml`：RAN4 提案对齐的大尺度/PHY 基线；
+- `configs/single_sector_tracking_detection.yaml`：单基站、单扇区、单目标跟踪检测。
+
+### 版本化参考数据
+
+- `reference/r4_2611910_monostatic_cdfs.csv`；
+- `reference/r4_2611910_bistatic_cdfs.csv`。
+
+本仓库只版本化已提取、体积可控且可审计的参考表。标准原始文档、提案附件和渲染副本位于本地 `sources/` 时不会提交到 Git。
+
+### 标准与工程参数分层
+
+TR 38.901/TR 36.777 只定义信道和校准相关参数，不定义本工程的 FFT、CP、感知符号布局、窗函数、CA-CFAR 训练/保护单元或扫描策略。这些工程参数必须由代码配置单独管理，4 GHz 工程结果不能声称复现 6 GHz 标准校准曲线。
+
+## 8. 输出文件
+
+根据命令不同，输出可能包含：
+
+- PNG：距离–多普勒、CFAR 掩码、角谱、CDF 和检测曲线；
+- CSV：扫描结果、SNR sweep、Monte Carlo trial 和统计表；
+- JSON：配置、种子、profile、引擎、信道 metadata、诊断和计时；
+- NPZ：可选的大型 X/Y/H/RD/硬件中间数组。
+
+所有 `outputs/` 目录均被忽略。建议正式实验记录：
+
+- Git commit SHA；
+- 根种子与子流种子；
+- `channel_model` 和 profile 名；
+- `signal_engine`；
+- 试验数和有效 CUT 数；
+- CFAR 的 `P_FA,cut`、目标 `P_FA,map` 和比例标定值；
+- 是否启用 CFO/SFO/相位噪声及其参数。
+
+## 9. 测试与验证
+
+根包和 UAV-Simple 使用独立测试目录。建议分别运行，以避免 `pyproject.toml` 的根级 `testpaths` 隐藏 UAV 子目录测试。
+
+```powershell
+# RAN4/reference 和单扇区跟踪基线
+python -m pytest tests -q
+
+# UAV-Simple-v7 全部测试
+python -m pytest uav_simple_v1_fd_20260817\tests -q
+```
+
+2026-08-23 本地发布前验证结果：根包 `45 passed`，UAV-Simple `90 passed`。两套测试均只出现当前 Python 环境中 `pyreadline` 的第三方弃用警告。
+
+测试覆盖：
+
+- 配置合法性、CP 安全范围和固定随机种子；
+- UMa-AV LOS/PL/SF、RCS、双程损耗、单基地共享 LSP；
+- E0 标准数值锚点和 E1 的 R⁻⁴/RCS/Doppler 缩放；
+- OFDM 映射、Parseval、CP、分数延迟和 TD/FD 一致性；
+- 热噪声、物理 SNR、可控 SNR 和多目标复电压叠加；
+- CFO/SFO/相位噪声的符号、连续性、可回放性和分块不变性；
+- RD 轴、CA-CFAR、ROI、Pfa、Wilson 区间和标定；
+- 二维 Bartlett 方位角/俯仰角和多目标关联；
+- 位置 Monte Carlo 的随机流隔离、输出文件和统计汇总。
+
+## 10. 复现原则
+
+1. 配置是物理假设的唯一入口，信道模块不复制 FFT/CP 参数；
+2. dB 功率转换为复幅度必须使用 `10^(-L/20)`，不能使用功率比例直接乘样本；
+3. RCS 只在目标耦合损耗中进入一次；
+4. 单基地前后链路共享同一 SF realization；
+5. SF、RCS 等慢变量在一个 CPI 内保持固定；
+6. 载波/时延相位只能在一处施加；
+7. 位置、SF、RCS、快衰落、背景和噪声使用独立随机流；
+8. 低 Pfa 结论必须报告有效 CUT 数、样本数和置信区间；
+9. 零填充只细化显示栅格，不提高物理分辨率；
+10. 所有标准对齐结论必须注明频率、场景、profile 和未实现机制。
+
+## 11. 推荐阅读顺序
+
+如果重点是 UAV-Simple：
+
+```text
+uav_simple_v1_fd_20260817/README.md
+  -> uav_sensing_sim/config.py
+  -> uav_sensing_sim/channel/isac38901/
+  -> uav_sensing_sim/model.py + time_channel.py
+  -> uav_sensing_sim/processing.py
+  -> uav_sensing_sim/simulation.py
+  -> tests/
+```
+
+如果重点是 RAN4/reference baseline：
+
+```text
+docs/source_analysis/R4-2611910-settings.md
+  -> configs/r4_2611910_baseline.yaml
+  -> src/zte_isac_sim/propagation.py
+  -> src/zte_isac_sim/waveform.py
+  -> src/zte_isac_sim/detection.py
+  -> src/zte_isac_sim/simulation.py
+  -> tests/
+```
+
+设计和实施历史位于 `docs/superpowers/plans/`，其中记录了频域单目标、多目标/物理 SNR、时域 OFDM/硬件非理想、双版本 UAV 信道等阶段的实施边界。
+
+## 12. 版本控制与仓库内容策略
+
+应提交：
+
+- Python 源码和测试；
+- YAML 配置；
+- 体积可控的参考 CSV；
+- README、参数登记表、分析、建议和实施计划；
+- 可复现实验所需的小型静态资源。
+
+不应提交：
+
+- `.venv/`、`__pycache__/`、`.pytest_cache/`；
+- `.vscode/` 等个人编辑器状态；
+- `outputs/` 和大型 NPZ 中间结果；
+- `sources/` 下的标准原件和提案附件；
+- 已有版本化目录的重复 ZIP 快照。
+
+## 13. 许可与引用说明
+
+仓库当前未提供独立的 `LICENSE` 文件。除非仓库所有者另行声明，不应假设代码或文档已授予特定开源许可。
+
+3GPP、ETSI、提案编号和标准名称仅用于说明仿真参数来源和技术背景。本仓库不是 3GPP 或 ETSI 的官方实现，标准一致性结论应结合对应版本的规范原文和正式校准数据复核。
