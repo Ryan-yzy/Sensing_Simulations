@@ -56,8 +56,19 @@ def test_sampled_targets_stay_inside_selected_beam_with_fixed_velocity_and_rcs()
     assert seen_beams == {beam.beam_id for beam in sim.build_beams(cfg)}
 
 
-def _fake_one_beam_drop(cfg, beam, target, X, rng, *, keep_intermediates):
-    del cfg, X, rng
+def _fake_one_beam_drop(
+    cfg,
+    beam,
+    target,
+    X,
+    rng,
+    *,
+    phases_rad,
+    keep_intermediates,
+    impairment_rng,
+):
+    del cfg, X, rng, impairment_rng
+    assert phases_rad in {(0.0,), ()}
     assert keep_intermediates is False
     return {
         "beam": beam,
@@ -66,7 +77,11 @@ def _fake_one_beam_drop(cfg, beam, target, X, rng, *, keep_intermediates):
         "detections": [],
         "detected": False,
         "peaks": [],
+        "cfar_detection_cell_count": 0,
+        "cfar_valid_cut_count": 10,
         "beam_gain_voltage": 1.0,
+        "signal_engine": "td_ofdm",
+        "cp_safe_range_m": 351.0,
         "snr_diagnostics": [
             {
                 "beam_voltage_gain": 1.0,
@@ -105,9 +120,12 @@ def test_monte_carlo_seed_reproduces_trials_and_each_trial_runs_one_beam(monkeyp
     first = sim.run_position_monte_carlo(cfg, mc_cfg)
     second = sim.run_position_monte_carlo(cfg, mc_cfg)
 
-    assert first == second
+    assert first["trials"] == second["trials"]
+    first_summary = {key: value for key, value in first["summary"].items() if key != "performance"}
+    second_summary = {key: value for key, value in second["summary"].items() if key != "performance"}
+    assert first_summary == second_summary
     assert len(first["trials"]) == mc_cfg.n_trials
-    assert len(calls) == 2 * mc_cfg.n_trials
+    assert len(calls) == 4 * mc_cfg.n_trials
     assert all(row["correct_gate"] is False for row in first["trials"])
 
     replay_row = first["trials"][7]
@@ -215,6 +233,10 @@ def test_cli_exposes_position_monte_carlo_controls():
             "mc-position",
             "--trials",
             "12",
+            "--engine",
+            "fd-reference",
+            "--td-symbol-chunk",
+            "4",
             "--mc-seed",
             "77",
             "--range-min",
@@ -230,6 +252,8 @@ def test_cli_exposes_position_monte_carlo_controls():
 
     assert args.command == "mc-position"
     assert args.trials == 12
+    assert args.engine == "fd-reference"
+    assert args.td_symbol_chunk == 4
     assert args.mc_seed == 77
     assert args.range_min == 40.0
     assert args.range_max == 160.0

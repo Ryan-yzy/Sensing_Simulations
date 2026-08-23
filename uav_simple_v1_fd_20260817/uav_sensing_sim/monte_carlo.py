@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import time
+import tracemalloc
 from typing import Any, Sequence
 
 import numpy as np
@@ -13,12 +15,16 @@ from .config import (
     SimConfig,
     Target,
     build_beams,
+    cp_safe_range_m,
+    effective_cp_safe_range_m,
     make_target,
+    ofdm_sample_rate_hz,
     validate_config,
     validate_position_monte_carlo_config,
 )
+from .impairments import hardware_impairment_metadata
 from .model import make_qpsk_reference
-from .simulation import evaluate_detection, run_one_beam_drop
+from .simulation import evaluate_detection, run_one_beam_drop, wilson_interval
 
 
 def sample_random_beam(cfg: SimConfig, rng: np.random.Generator) -> Beam:
@@ -65,7 +71,9 @@ def _optional_detection_value(detection: Any, name: str) -> float | None:
 
 def build_position_trial_row(
     trial_id: int,
-    trial_seed: int,
+    position_seed: int,
+    noise_seed: int,
+    impairment_seed: int,
     beam: Beam,
     target: Target,
     result: dict[str, Any],
@@ -74,6 +82,14 @@ def build_position_trial_row(
     """Flatten one processed trial into a compact CSV/JSON-safe row."""
 
     detection = result["detection"]
+    for candidate in result["detections"]:
+        if (
+            abs(candidate.range_m - target.range_m) <= 3.05
+            and abs(candidate.radial_velocity_mps - target.radial_velocity_mps)
+            <= 1.17
+        ):
+            detection = candidate
+            break
     diagnostics = result["snr_diagnostics"][0]
     azimuth_offset = target.azimuth_deg - beam.az_center_deg
     elevation_offset = target.elevation_deg - beam.el_center_deg
@@ -98,7 +114,12 @@ def build_position_trial_row(
 
     return {
         "trial_id": int(trial_id),
-        "trial_seed": int(trial_seed),
+        "trial_seed": int(position_seed),  # Backward-compatible position-seed alias.
+        "position_seed": int(position_seed),
+        "noise_seed": int(noise_seed),
+        "impairment_seed": int(impairment_seed),
+        "signal_engine": result["signal_engine"],
+        "cp_safe_range_m": result["cp_safe_range_m"],
         "beam_id": beam.beam_id,
         "beam_az_center_deg": beam.az_center_deg,
         "beam_el_center_deg": beam.el_center_deg,
@@ -245,8 +266,40 @@ def summarize_position_monte_carlo(
     )
     summary = {
         "experiment": "random_position_single_beam_monte_carlo",
+        "simulation_version": "time_domain_ofdm_impairments_v2",
+        "signal_engine": cfg.signal_engine,
         "n_trials": mc_cfg.n_trials,
         "master_seed": mc_cfg.master_seed,
+        "waveform_seed": mc_cfg.waveform_seed,
+        "fixed_target_phase_rad": mc_cfg.fixed_target_phase_rad,
+        "seed_contract": {
+            "position": "independent child seed per trial",
+            "noise": "independent child seed per trial",
+            "hardware_impairments": "independent child seed per trial",
+            "waveform": "one fixed QPSK grid for all trials",
+            "target_phase": "fixed nuisance value for all trials",
+        },
+        "engine_metadata": {
+            "ofdm_sample_rate_hz": ofdm_sample_rate_hz(cfg),
+            "n_ofdm_fft": cfg.n_ofdm_fft,
+            "n_range_fft": cfg.n_range_fft,
+            "n_cp_short": cfg.n_cp_short,
+            "n_cp_long": cfg.n_cp_long,
+            "cp_safe_range_m": cp_safe_range_m(cfg),
+            "effective_cp_safe_range_m": effective_cp_safe_range_m(cfg),
+            "td_symbol_chunk": cfg.td_symbol_chunk,
+            "range_search_min_m": cfg.range_search_min_m,
+            "range_search_max_m": cfg.range_search_max_m,
+            "pfa_per_cut": cfg.pfa_per_cut,
+            "pfa_map_target": cfg.pfa_map_target,
+            "cfar_scale_override": cfg.cfar_scale_override,
+            "hardware_impairments": hardware_impairment_metadata(
+                cfg, cfg.signal_engine
+            ),
+            "phase_noise_seed_usage": (
+                "per-trial impairment_seed overrides the single-run default"
+            ),
+        },
         "fixed_parameters": {
             "velocity_mps": mc_cfg.fixed_velocity_mps,
             "rcs_dbsm": mc_cfg.fixed_rcs_dbsm,
@@ -291,36 +344,135 @@ def run_position_monte_carlo(
 
     validate_config(cfg)
     validate_position_monte_carlo_config(mc_cfg)
-    child_seeds = np.random.SeedSequence(mc_cfg.master_seed).spawn(mc_cfg.n_trials)
+    if mc_cfg.range_min_m < cfg.range_search_min_m:
+        raise ValueError("Monte Carlo range_min_m is below the configured search ROI")
+    engine_safe_range_m = (
+        effective_cp_safe_range_m(cfg)
+        if cfg.signal_engine == "td_ofdm"
+        else cp_safe_range_m(cfg)
+    )
+    if mc_cfg.range_max_m > min(
+        cfg.range_search_max_m, engine_safe_range_m
+    ) + 1e-9:
+        raise ValueError("Monte Carlo range_max_m exceeds the search ROI or CP-safe range")
+    (
+        position_parent,
+        noise_parent,
+        impairment_parent,
+        h0_beam_parent,
+        h0_noise_parent,
+        h0_impairment_parent,
+    ) = (
+        np.random.SeedSequence(mc_cfg.master_seed).spawn(6)
+    )
+    position_children = position_parent.spawn(mc_cfg.n_trials)
+    noise_children = noise_parent.spawn(mc_cfg.n_trials)
+    impairment_children = impairment_parent.spawn(mc_cfg.n_trials)
+    n_h0_trials = (
+        mc_cfg.n_trials
+        if mc_cfg.n_noise_only_trials is None
+        else mc_cfg.n_noise_only_trials
+    )
+    h0_beam_children = h0_beam_parent.spawn(n_h0_trials)
+    h0_noise_children = h0_noise_parent.spawn(n_h0_trials)
+    h0_impairment_children = h0_impairment_parent.spawn(n_h0_trials)
+    X = make_qpsk_reference(np.random.default_rng(mc_cfg.waveform_seed), cfg)
     trial_rows: list[dict[str, Any]] = []
+    trial_seconds: list[float] = []
+    h0_trial_seconds: list[float] = []
+    tracing_was_active = tracemalloc.is_tracing()
+    if not tracing_was_active:
+        tracemalloc.start()
 
-    for trial_id, child_seed in enumerate(child_seeds):
-        # Use the recorded integer as the actual Generator seed so a CSV row can
-        # be replayed directly with np.random.default_rng(trial_seed).
-        trial_seed = int(child_seed.generate_state(1, dtype=np.uint32)[0])
-        rng = np.random.default_rng(trial_seed)
-        beam = sample_random_beam(cfg, rng)
-        target = sample_target_position_in_beam(beam, mc_cfg, rng)
-        X = make_qpsk_reference(rng, cfg)
+    for trial_id, (position_child, noise_child, impairment_child) in enumerate(
+        zip(position_children, noise_children, impairment_children)
+    ):
+        start = time.perf_counter()
+        position_seed = int(position_child.generate_state(1, dtype=np.uint32)[0])
+        noise_seed = int(noise_child.generate_state(1, dtype=np.uint32)[0])
+        impairment_seed = int(
+            impairment_child.generate_state(1, dtype=np.uint32)[0]
+        )
+        position_rng = np.random.default_rng(position_seed)
+        noise_rng = np.random.default_rng(noise_seed)
+        impairment_rng = np.random.default_rng(impairment_seed)
+        beam = sample_random_beam(cfg, position_rng)
+        target = sample_target_position_in_beam(beam, mc_cfg, position_rng)
         result = run_one_beam_drop(
             cfg,
             beam,
             target,
             X,
-            rng,
+            noise_rng,
+            phases_rad=(mc_cfg.fixed_target_phase_rad,),
             keep_intermediates=False,
+            impairment_rng=impairment_rng,
         )
         evaluation = evaluate_detection(result)
         trial_rows.append(
             build_position_trial_row(
                 trial_id,
-                trial_seed,
+                position_seed,
+                noise_seed,
+                impairment_seed,
                 beam,
                 target,
                 result,
                 evaluation,
             )
         )
+        trial_seconds.append(time.perf_counter() - start)
+
+    false_alarm_maps = 0
+    false_alarm_cuts = 0
+    valid_cuts_per_map = 0
+    for beam_child, noise_child, impairment_child in zip(
+        h0_beam_children,
+        h0_noise_children,
+        h0_impairment_children,
+    ):
+        start = time.perf_counter()
+        beam_rng = np.random.default_rng(beam_child)
+        noise_rng = np.random.default_rng(noise_child)
+        impairment_rng = np.random.default_rng(impairment_child)
+        beam = sample_random_beam(cfg, beam_rng)
+        h0_result = run_one_beam_drop(
+            cfg,
+            beam,
+            (),
+            X,
+            noise_rng,
+            phases_rad=(),
+            keep_intermediates=False,
+            impairment_rng=impairment_rng,
+        )
+        false_cut_count = h0_result["cfar_detection_cell_count"]
+        false_alarm_maps += int(false_cut_count > 0)
+        false_alarm_cuts += false_cut_count
+        valid_cuts_per_map = h0_result["cfar_valid_cut_count"]
+        h0_trial_seconds.append(time.perf_counter() - start)
 
     aggregates = summarize_position_monte_carlo(cfg, mc_cfg, trial_rows)
+    aggregates["summary"]["false_alarm_results"] = {
+        "n_noise_only_trials": n_h0_trials,
+        "pfa_per_cut_design": cfg.pfa_per_cut,
+        "empirical_pfa_map": false_alarm_maps / n_h0_trials,
+        "map_pfa_confidence_interval": wilson_interval(
+            false_alarm_maps, n_h0_trials
+        ),
+        "empirical_pfa_per_cut": false_alarm_cuts
+        / (n_h0_trials * valid_cuts_per_map),
+        "false_alarm_maps": false_alarm_maps,
+        "false_alarm_cuts": false_alarm_cuts,
+        "valid_cuts_per_map": valid_cuts_per_map,
+    }
+    _, peak_python_bytes = tracemalloc.get_traced_memory()
+    if not tracing_was_active:
+        tracemalloc.stop()
+    aggregates["summary"]["performance"] = {
+        "median_trial_seconds": float(np.median(trial_seconds)),
+        "median_noise_only_trial_seconds": float(np.median(h0_trial_seconds)),
+        "peak_python_tracemalloc_bytes": int(peak_python_bytes),
+        "memory_note": "Python allocator peak; NumPy native buffers are not fully captured",
+    }
     return {"trials": trial_rows, **aggregates}

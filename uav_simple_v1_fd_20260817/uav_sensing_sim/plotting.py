@@ -14,9 +14,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from .config import Detection, SimConfig, Target, derived_axes
+from .config import (
+    Detection,
+    SimConfig,
+    Target,
+    cp_safe_range_m,
+    derived_axes,
+    ofdm_sample_rate_hz,
+)
 from .model import snr_definition
-from .processing import cfar_training_cell_count
+from .processing import cfar_threshold_factor, cfar_training_cell_count
 
 
 def normalized_power_db(power: np.ndarray, floor_db: float = -80.0) -> np.ndarray:
@@ -228,7 +235,15 @@ def scene_summary(result: dict[str, Any]) -> dict[str, Any]:
     target_snr_rows = result["snr_diagnostics"]
     n_train = cfar_training_cell_count(cfg)
     summary: dict[str, Any] = {
+        "simulation_version": "time_domain_ofdm_impairments_v2",
+        "signal_engine": result["signal_engine"],
+        "channel": {
+            "model": result["channel_model"],
+            "standard_version": result["standard_version"],
+            "paths": list(result["channel_path_metadata"]),
+        },
         "seed": cfg.seed,
+        "hardware_impairments": result["hardware_impairments"],
         "beam": result["beam"].beam_id,
         "detected": result["detected"],
         "truths": [asdict(target) for target in targets],
@@ -236,6 +251,27 @@ def scene_summary(result: dict[str, Any]) -> dict[str, Any]:
         "association": result.get("association"),
         "snr_definition": snr_definition(cfg),
         "per_target_snr": target_snr_rows,
+        "engine": {
+            "n_ofdm_fft": cfg.n_ofdm_fft,
+            "n_range_fft": cfg.n_range_fft,
+            "ofdm_fft_norm": cfg.ofdm_fft_norm,
+            "sample_rate_hz": ofdm_sample_rate_hz(cfg),
+            "n_cp_short": cfg.n_cp_short,
+            "n_cp_long": cfg.n_cp_long,
+            "cp_margin_samples": cfg.cp_margin_samples,
+            "cp_safe_range_m": cp_safe_range_m(cfg),
+            "fractional_delay_method": cfg.fractional_delay_method,
+            "doppler_time_mode": cfg.doppler_time_mode,
+            "td_symbol_chunk": cfg.td_symbol_chunk,
+        },
+        "search_and_false_alarm": {
+            "range_search_min_m": cfg.range_search_min_m,
+            "range_search_max_m": cfg.range_search_max_m,
+            "pfa_per_cut": cfg.pfa_per_cut,
+            "pfa_map_target": cfg.pfa_map_target,
+            "cfar_scale_override": cfg.cfar_scale_override,
+            "valid_cuts": result["cfar_valid_cut_count"],
+        },
         "derived": {
             "wavelength_m": float(axes["wavelength_m"]),
             "active_bandwidth_hz": bandwidth_hz,
@@ -244,9 +280,15 @@ def scene_summary(result: dict[str, Any]) -> dict[str, Any]:
             "doppler_spacing_hz": float(axes["doppler_hz"][1] - axes["doppler_hz"][0]),
             "velocity_spacing_mps": float(axes["velocity_mps"][1] - axes["velocity_mps"][0]),
             "cfar_training_cells": n_train,
-            "cfar_alpha": n_train * (cfg.pfa_per_cut ** (-1.0 / n_train) - 1.0),
+            "cfar_alpha": cfar_threshold_factor(cfg),
         },
         "intermediate_shapes": result["intermediate_shapes"],
+        "impairment_intermediate_shapes": {
+            name: tuple(value.shape)
+            for name, value in result.get(
+                "impairment_intermediates", {}
+            ).items()
+        },
         "number_of_cfar_local_peaks": len(result["peaks"]),
     }
     if len(targets) == 1:
@@ -271,6 +313,25 @@ def write_json(path: Path, value: dict[str, Any]) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def write_intermediates_npz(path: Path, result: dict[str, Any]) -> Path:
+    """Write opt-in numeric receiver diagnostics without Python object arrays."""
+
+    required = ("X", "Y", "H", "RD", "P_RD", "threshold", "cfar_mask")
+    missing = [name for name in required if name not in result]
+    if missing:
+        raise ValueError(
+            "intermediate arrays were not retained: " + ", ".join(missing)
+        )
+    arrays = {name: np.asarray(result[name]) for name in required}
+    for name, value in result.get("impairment_intermediates", {}).items():
+        arrays[f"impairment_{name}"] = np.asarray(value)
+    for name, value in result.get("axes", {}).items():
+        arrays[f"axis_{name}"] = np.asarray(value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **arrays)
+    return path
+
+
 def scan_rows(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten single-target eight-beam results for CSV output."""
 
@@ -283,6 +344,9 @@ def scan_rows(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows.append(
             {
                 "beam_id": beam.beam_id,
+                "signal_engine": result["signal_engine"],
+                "channel_model": result["channel_model"],
+                "standard_version": result["standard_version"],
                 "cpi_start_s": beam.cpi_start_s,
                 "target_range_at_cpi_m": target.range_m,
                 "target_signal_present": result["target_signal_present"],

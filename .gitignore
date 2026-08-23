@@ -2,9 +2,13 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.vscode/
 build/
 dist/
 *.egg-info/
+
+# Local archive snapshot; the versioned directory is authoritative.
+/uav_simple_v1_fd_20260817.zip
 
 # Local standards packages and reproducible generated artifacts.
 sources/

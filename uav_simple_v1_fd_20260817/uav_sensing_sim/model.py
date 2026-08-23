@@ -10,12 +10,21 @@ sweeps and algebraic tests.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from typing import Sequence
 
 import numpy as np
 
 from .config import Beam, SimConfig, Target, derived_axes, ideal_beam_voltage_gain, slow_times_for_beam
+from .channel.isac38901 import (
+    ChannelRealization,
+    build_free_space_channel,
+    build_minimal_uma_av_channel,
+    calibration_6ghz_minimal,
+    engineering_4ghz_ofdm,
+    engineering_4ghz_ofdm_standard_rcs,
+)
 
 
 def make_qpsk_reference(rng: np.random.Generator, cfg: SimConfig) -> np.ndarray:
@@ -82,6 +91,106 @@ def thermal_noise_power_per_re_w(cfg: SimConfig) -> float:
     )
 
 
+def _target_cartesian_state(
+    cfg: SimConfig, target: Target
+) -> tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+]:
+    """Map the existing range/angle/radial truth to one Cartesian geometry."""
+
+    if target.range_m <= 0.0:
+        raise ValueError("target range must be positive")
+    azimuth_rad = math.radians(target.azimuth_deg)
+    elevation_rad = math.radians(target.elevation_deg)
+    direction = (
+        math.cos(elevation_rad) * math.cos(azimuth_rad),
+        math.cos(elevation_rad) * math.sin(azimuth_rad),
+        math.sin(elevation_rad),
+    )
+    bs_position = (0.0, 0.0, cfg.bs_height_m)
+    uav_position = tuple(
+        bs_position[index] + target.range_m * direction[index]
+        for index in range(3)
+    )
+    bs_velocity = (0.0, 0.0, 0.0)
+    uav_velocity = tuple(-target.radial_velocity_mps * value for value in direction)
+    return bs_position, uav_position, bs_velocity, uav_velocity
+
+
+def build_target_channel_realization(
+    cfg: SimConfig, target: Target, *, initial_phase_rad: float = 0.0
+) -> ChannelRealization:
+    """Build the selected one-path UAV channel without adding carrier phase."""
+
+    bs_position, uav_position, bs_velocity, uav_velocity = _target_cartesian_state(
+        cfg, target
+    )
+    actual_uav_height_m = uav_position[2]
+    if cfg.channel_model == "legacy_free_space":
+        base_legacy_profile = engineering_4ghz_ofdm()
+        profile = replace(
+            base_legacy_profile,
+            name="legacy_free_space",
+            fc_hz=cfg.fc_hz,
+            bs_height_m=cfg.bs_height_m,
+            uav_height_m=actual_uav_height_m,
+            rcs_dbsm=target.rcs_dbsm,
+            tx_power_dbm=cfg.tx_power_dbm,
+            noise_figure_db=cfg.noise_figure_db,
+            standard=replace(
+                base_legacy_profile.standard,
+                standard_version=cfg.standard_version,
+                target_channel_clause="legacy free-space monostatic radar equation",
+            ),
+        )
+        return build_free_space_channel(
+            profile,
+            bs_position_m=bs_position,
+            uav_position_m=uav_position,
+            bs_velocity_mps=bs_velocity,
+            uav_velocity_mps=uav_velocity,
+            rcs_dbsm=target.rcs_dbsm,
+            initial_phase_rad=initial_phase_rad,
+        )
+
+    if math.isclose(cfg.fc_hz, 6e9, rel_tol=0.0, abs_tol=1e-6):
+        base_profile = calibration_6ghz_minimal()
+    elif math.isclose(cfg.fc_hz, 4e9, rel_tol=0.0, abs_tol=1e-6):
+        base_profile = engineering_4ghz_ofdm_standard_rcs()
+    else:
+        base_profile = replace(
+            calibration_6ghz_minimal(),
+            name=f"tr38901_uma_av_fixed_rcs_{cfg.fc_hz / 1e9:g}ghz",
+            fc_hz=cfg.fc_hz,
+        )
+    profile = replace(
+        base_profile,
+        bs_height_m=cfg.bs_height_m,
+        uav_height_m=actual_uav_height_m,
+        rcs_dbsm=cfg.channel_rcs_dbsm,
+        shadow_fading_enabled=cfg.shadow_fading_enabled,
+        tx_power_dbm=cfg.tx_power_dbm,
+        noise_figure_db=cfg.noise_figure_db,
+        standard=replace(
+            base_profile.standard,
+            standard_version=cfg.standard_version,
+        ),
+    )
+    return build_minimal_uma_av_channel(
+        profile,
+        bs_position_m=bs_position,
+        uav_position_m=uav_position,
+        bs_velocity_mps=bs_velocity,
+        uav_velocity_mps=uav_velocity,
+        shadow_fading_db=cfg.shadow_fading_db,
+        rcs_dbsm=cfg.channel_rcs_dbsm,
+        initial_phase_rad=initial_phase_rad,
+    )
+
+
 def reference_received_power_w(cfg: SimConfig, target: Target) -> float:
     """Return total peak-beam echo power at one receive element in watts.
 
@@ -90,22 +199,17 @@ def reference_received_power_w(cfg: SimConfig, target: Target) -> float:
     included once; receive-array processing gain is deliberately excluded.
     """
 
-    if target.range_m <= 0.0:
-        raise ValueError("target range must be positive")
-    wavelength_m = cfg.c_mps / cfg.fc_hz
-    numerator = (
+    path = build_target_channel_realization(cfg, target).paths[0]
+    transmit_and_antenna_power_w = (
         dbm_to_w(cfg.tx_power_dbm)
         * db_to_linear(cfg.tx_peak_gain_dbi)
         * db_to_linear(cfg.rx_element_gain_dbi)
-        * wavelength_m**2
-        * db_to_linear(target.rcs_dbsm)
     )
-    denominator = (
-        (4.0 * math.pi) ** 3
-        * target.range_m**4
-        * db_to_linear(cfg.system_loss_db)
+    return (
+        transmit_and_antenna_power_w
+        * path.power_gain
+        / db_to_linear(cfg.system_loss_db)
     )
-    return numerator / denominator
 
 
 def noise_power_per_re(cfg: SimConfig) -> float:
@@ -164,7 +268,15 @@ def snr_definition(cfg: SimConfig) -> dict[str, object]:
     """Return a machine-readable statement of the simulation's SNR contract."""
 
     definition = {
+        "signal_engine": cfg.signal_engine,
         "amplitude_mode": cfg.amplitude_mode,
+        "channel_model": cfg.channel_model,
+        "standard_version": cfg.standard_version,
+        "fixed_channel_rcs_dbsm": (
+            cfg.channel_rcs_dbsm
+            if cfg.channel_model == "tr38901_uma_av_fixed_rcs"
+            else None
+        ),
         "name": "per_receive_element_per_occupied_RE_reference_input_SNR",
         "linear_formula": "SNR_RE_ref_i = (P_r_ref_i/N_sc) / P_noise_RE",
         "noise_power_formula": "P_noise_RE = k*T0*F*Delta_f",
@@ -225,9 +337,9 @@ def simulate_target_component(
     if X.shape != (cfg.n_sc, cfg.n_slow):
         raise ValueError(f"X has shape {X.shape}, expected {(cfg.n_sc, cfg.n_slow)}")
     axes = derived_axes(cfg)
-    wavelength_m = float(axes["wavelength_m"])
-    delay_s = 2.0 * target.range_m / cfg.c_mps  # Monostatic two-way propagation delay.
-    doppler_hz = 2.0 * target.radial_velocity_mps / wavelength_m  # Two-way Doppler.
+    path = build_target_channel_realization(cfg, target)
+    delay_s = path.paths[0].delay_s
+    doppler_hz = path.paths[0].doppler_hz
     absolute_times_s = slow_times_for_beam(beam, cfg)
     relative_times_s = absolute_times_s - absolute_times_s[0]
     delay_phase = np.exp(
@@ -260,7 +372,8 @@ def simulate_fd_echo_multi(
     noise_enabled: bool = True,
     phases_rad: Sequence[float] | None = None,
     snr_overrides_db: Sequence[float | None] | None = None,
-) -> np.ndarray:
+    return_components: bool = False,
+) -> np.ndarray | tuple[np.ndarray, tuple[np.ndarray, ...]]:
     """Superpose any number of point-target voltages, then add one shared AWGN cube.
 
     Target voltages, rather than powers, are added because all echoes occupy the
@@ -271,8 +384,6 @@ def simulate_fd_echo_multi(
     """
 
     target_list = tuple(targets)
-    if not target_list:
-        raise ValueError("at least one target is required; use an out-of-beam target for noise-only runs")
     if phases_rad is None:
         phases = tuple(float(value) for value in rng.uniform(0.0, 2.0 * np.pi, len(target_list)))
     else:
@@ -286,18 +397,24 @@ def simulate_fd_echo_multi(
     if len(overrides) != len(target_list):
         raise ValueError("snr_overrides_db must have one value per target")
 
-    signal = np.zeros((cfg.n_rx, cfg.n_sc, cfg.n_slow), dtype=np.complex64)
-    for target, phase_rad, override_db in zip(target_list, phases, overrides):
-        signal += simulate_target_component(
+    components = tuple(
+        simulate_target_component(
             cfg, beam, target, X, phase_rad=phase_rad, snr_in_db=override_db
         )
+        for target, phase_rad, override_db in zip(target_list, phases, overrides)
+    )
+    signal = np.zeros((cfg.n_rx, cfg.n_sc, cfg.n_slow), dtype=np.complex64)
+    for component in components:
+        signal += component
     if not noise_enabled:
-        return signal
-    noise_sigma = np.float32(math.sqrt(noise_power_per_re(cfg) / 2.0))
-    noise_real = rng.standard_normal(signal.shape, dtype=np.float32)
-    noise_imag = rng.standard_normal(signal.shape, dtype=np.float32)
-    noise = noise_sigma * (noise_real + np.complex64(1j) * noise_imag)
-    return (signal + noise).astype(np.complex64, copy=False)
+        received = signal
+    else:
+        noise_sigma = np.float32(math.sqrt(noise_power_per_re(cfg) / 2.0))
+        noise_real = rng.standard_normal(signal.shape, dtype=np.float32)
+        noise_imag = rng.standard_normal(signal.shape, dtype=np.float32)
+        noise = noise_sigma * (noise_real + np.complex64(1j) * noise_imag)
+        received = (signal + noise).astype(np.complex64, copy=False)
+    return (received, components) if return_components else received
 
 
 def simulate_fd_echo(

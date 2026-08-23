@@ -14,9 +14,29 @@ without a unit are explicitly described as counts, ratios, or identifiers.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class HardwareImpairmentConfig:
+    """Receiver oscillator and sampling-clock impairments.
+
+    Positive CFO follows the positive target-Doppler convention. Residual SFO
+    is measured after timing alignment at the first sensing symbol of a CPI.
+    The Wiener linewidth is the Lorentzian 3 dB linewidth in hertz.
+    """
+
+    enabled: bool = False
+    cfo_hz: float = 0.0
+    cfo_initial_phase_rad: float = 0.0
+    sfo_ppm: float = 0.0
+    phase_noise_model: str = "wiener"
+    phase_noise_linewidth_hz: float = 0.0
+    phase_noise_initial_phase_rad: float = 0.0
+    phase_noise_seed: int = 20260823
+    fd_approximation: str = "cpe_phase_slope"
 
 
 @dataclass(frozen=True)
@@ -27,6 +47,15 @@ class SimConfig:
     scs_hz: float = 30e3  # Spacing between adjacent occupied subcarriers, hertz.
     n_prb: int = 273  # Number of occupied 12-subcarrier NR physical resource blocks.
     n_sc: int = 3276  # Number of contiguous sensing subcarriers (n_prb * 12).
+    signal_engine: str = "td_ofdm"  # Received-grid engine: "fd_reference" or "td_ofdm".
+    n_ofdm_fft: int = 4096  # OFDM modulation FFT length; independent of range display FFT.
+    ofdm_fft_norm: str = "ortho"  # Unitary FFT contract preserving per-bin noise variance.
+    n_cp_short: int = 288  # Normal-CP short prefix at 122.88 MHz, samples.
+    n_cp_long: int = 352  # Normal-CP long prefix at 122.88 MHz, samples.
+    cp_margin_samples: int = 0  # Reserved samples subtracted from the shortest usable CP.
+    fractional_delay_method: str = "circular_fft"  # CP-valid single-path fractional delay backend.
+    doppler_time_mode: str = "samplewise"  # Apply Doppler at every useful time-domain sample.
+    td_symbol_chunk: int = 8  # Number of sensing symbols processed per TD working chunk.
     n_range_fft: int = 4096  # Range-IFFT length; excess bins are frequency zero padding.
     n_slots_cpi: int = 128  # Number of 0.5 ms slots in one beam's coherent processing interval.
     slot_s: float = 0.5e-3  # NR slot duration for 30 kHz SCS, seconds.
@@ -47,6 +76,12 @@ class SimConfig:
     cpi_starts_s: tuple[float, ...] = (0.0, 0.512)  # Absolute start time of each horizontal-beam CPI, seconds.
     beam_pattern: str = "rect"  # Ideal transmit-beam model: rectangular coverage or Gaussian power.
     amplitude_mode: str = "radar_equation"  # Default physical echo mode; "snr_controlled" is retained for sweeps.
+    channel_model: str = "legacy_free_space"  # "legacy_free_space" or the Rel-19 minimal fixed-RCS channel.
+    standard_version: str = "legacy"  # Traceability label; updated by minimal-channel profiles.
+    bs_height_m: float = 25.0  # Global-coordinate base-station height, metres.
+    channel_rcs_dbsm: float = -12.81  # Fixed RCS used only by the minimal Rel-19 channel, dBsm.
+    shadow_fading_enabled: bool = False  # Enable a configured drop-level UMa-AV shadow value.
+    shadow_fading_db: float = 0.0  # One shared monostatic SF realization for both legs, dB.
     tx_power_dbm: float = 37.0  # Total conducted sensing-symbol power across all occupied subcarriers, dBm.
     tx_peak_gain_dbi: float = 0.0  # Peak transmit antenna gain used by the reference radar equation, dBi.
     rx_element_gain_dbi: float = 0.0  # Gain of one receive element; receive-array gain is not included, dBi.
@@ -61,8 +96,15 @@ class SimConfig:
     guard_r: int = 2  # CA-CFAR guard cells on each side in the range dimension.
     guard_d: int = 1  # CA-CFAR guard cells on each side in the Doppler dimension.
     pfa_per_cut: float = 1e-7  # Designed false-alarm probability for one ideal exponential-noise CUT.
+    pfa_map_target: float | None = None  # Optional empirical probability of any ROI false alarm.
+    cfar_scale_override: float | None = None  # Multiplier on the nominal exponential CA-CFAR alpha.
+    range_search_min_m: float = 0.0  # First physical range admitted to CFAR and peak extraction, metres.
+    range_search_max_m: float = 250.0  # Last physical range admitted to CFAR and peak extraction, metres.
     range_window: str = "hann"  # Window across occupied subcarriers before range IFFT.
     doppler_window: str = "hann"  # Window across slow time before Doppler FFT.
+    hardware: HardwareImpairmentConfig = field(
+        default_factory=HardwareImpairmentConfig
+    )
     seed: int = 20260817  # Seed for all NumPy random generators; dimensionless integer.
     c_mps: float = 299_792_458.0  # Vacuum propagation speed used for delay and wavelength, m/s.
 
@@ -78,11 +120,14 @@ class PositionMonteCarloConfig:
     """Controls for random-position, single-beam Monte Carlo experiments."""
 
     n_trials: int = 1000  # Number of independent target-present trials.
+    n_noise_only_trials: int | None = None  # H0 trials; None reuses n_trials.
     master_seed: int = 20260818  # Root seed used to derive replayable trial seeds.
+    waveform_seed: int = 20260819  # Seed for the one QPSK grid reused by every trial.
     range_min_m: float = 50.0  # Lower bound of the uniform target-range distribution, metres.
     range_max_m: float = 250.0  # Upper bound of the uniform target-range distribution, metres.
     fixed_velocity_mps: float = 15.0  # Fixed approaching radial velocity, metres per second.
     fixed_rcs_dbsm: float = -12.81  # Fixed target radar cross section, dBsm.
+    fixed_target_phase_rad: float = 0.0  # Fixed target nuisance phase for position-only trials.
     beam_selection_mode: str = "uniform"  # Equal-probability sampling over configured beams.
     save_trial_rows: bool = True  # Whether the CLI writes position_mc_trials.csv.
 
@@ -133,9 +178,24 @@ class Detection:
 
 
 def default_config() -> SimConfig:
-    """Return the single authoritative baseline configuration."""
+    """Return the backward-compatible previous free-space UAV configuration."""
 
     return SimConfig()
+
+
+def minimal_rcs_config(*, fc_hz: float = 6e9, shadow_fading_db: float = 0.0) -> SimConfig:
+    """Return a Rel-19 UMa-AV fixed-RCS configuration for the existing pipeline."""
+
+    return replace(
+        SimConfig(),
+        fc_hz=fc_hz,
+        channel_model="tr38901_uma_av_fixed_rcs",
+        standard_version="3GPP TR 38.901 V19.4.0",
+        channel_rcs_dbsm=-12.81,
+        shadow_fading_enabled=not math.isclose(shadow_fading_db, 0.0),
+        shadow_fading_db=shadow_fading_db,
+        tx_power_dbm=56.0 if math.isclose(fc_hz, 6e9) else 37.0,
+    )
 
 
 def validate_config(cfg: SimConfig) -> None:
@@ -143,6 +203,52 @@ def validate_config(cfg: SimConfig) -> None:
 
     if cfg.n_sc != cfg.n_prb * 12:
         raise ValueError("n_sc must equal n_prb * 12")
+    if cfg.signal_engine not in {"fd_reference", "td_ofdm"}:
+        raise ValueError("signal_engine must be 'fd_reference' or 'td_ofdm'")
+    if cfg.n_ofdm_fft < cfg.n_sc:
+        raise ValueError("n_ofdm_fft must be at least n_sc")
+    if cfg.ofdm_fft_norm != "ortho":
+        raise ValueError("ofdm_fft_norm must be 'ortho'")
+    if active_subcarrier_indices(cfg).size != np.unique(
+        active_subcarrier_indices(cfg)
+    ).size:
+        raise ValueError("active subcarrier bins must be unique in n_ofdm_fft")
+    if cfg.n_cp_short < 1 or cfg.n_cp_long < cfg.n_cp_short:
+        raise ValueError("CP lengths must be positive and n_cp_long >= n_cp_short")
+    if cfg.n_cp_long >= cfg.n_ofdm_fft:
+        raise ValueError("CP lengths must be shorter than n_ofdm_fft")
+    if not 0 <= cfg.cp_margin_samples < cfg.n_cp_short:
+        raise ValueError("cp_margin_samples must be smaller than n_cp_short")
+    if cfg.fractional_delay_method != "circular_fft":
+        raise ValueError("fractional_delay_method must be 'circular_fft'")
+    if cfg.doppler_time_mode != "samplewise":
+        raise ValueError("doppler_time_mode must be 'samplewise'")
+    if cfg.td_symbol_chunk < 1:
+        raise ValueError("td_symbol_chunk must be positive")
+    hardware = cfg.hardware
+    if not isinstance(hardware.enabled, bool):
+        raise ValueError("hardware.enabled must be boolean")
+    for name, value in {
+        "cfo_hz": hardware.cfo_hz,
+        "cfo_initial_phase_rad": hardware.cfo_initial_phase_rad,
+        "sfo_ppm": hardware.sfo_ppm,
+        "phase_noise_linewidth_hz": hardware.phase_noise_linewidth_hz,
+        "phase_noise_initial_phase_rad": hardware.phase_noise_initial_phase_rad,
+    }.items():
+        if not math.isfinite(value):
+            raise ValueError(f"hardware {name} must be finite")
+    if hardware.phase_noise_linewidth_hz < 0.0:
+        raise ValueError("hardware phase-noise linewidth must be nonnegative")
+    if hardware.phase_noise_model != "wiener":
+        raise ValueError("hardware phase_noise_model must be 'wiener'")
+    if not isinstance(hardware.phase_noise_seed, int) or isinstance(
+        hardware.phase_noise_seed, bool
+    ):
+        raise ValueError("hardware phase_noise_seed must be a nonnegative integer")
+    if hardware.phase_noise_seed < 0:
+        raise ValueError("hardware phase_noise_seed must be a nonnegative integer")
+    if hardware.fd_approximation != "cpe_phase_slope":
+        raise ValueError("hardware fd_approximation must be 'cpe_phase_slope'")
     if cfg.n_range_fft < cfg.n_sc:
         raise ValueError("n_range_fft must be at least n_sc")
     if cfg.n_slow != 2 * cfg.n_slots_cpi:
@@ -165,6 +271,28 @@ def validate_config(cfg: SimConfig) -> None:
         raise ValueError("beam_pattern must be 'rect' or 'gaussian'")
     if cfg.amplitude_mode not in {"radar_equation", "snr_controlled"}:
         raise ValueError("amplitude_mode must be 'radar_equation' or 'snr_controlled'")
+    if cfg.channel_model not in {
+        "legacy_free_space",
+        "tr38901_uma_av_fixed_rcs",
+    }:
+        raise ValueError(
+            "channel_model must be 'legacy_free_space' or "
+            "'tr38901_uma_av_fixed_rcs'"
+        )
+    if not isinstance(cfg.standard_version, str) or not cfg.standard_version:
+        raise ValueError("standard_version must be a nonempty string")
+    if not math.isfinite(cfg.bs_height_m):
+        raise ValueError("bs_height_m must be finite")
+    if not math.isfinite(cfg.channel_rcs_dbsm):
+        raise ValueError("channel_rcs_dbsm must be finite")
+    if not isinstance(cfg.shadow_fading_enabled, bool):
+        raise ValueError("shadow_fading_enabled must be boolean")
+    if not math.isfinite(cfg.shadow_fading_db):
+        raise ValueError("shadow_fading_db must be finite")
+    if not cfg.shadow_fading_enabled and not math.isclose(cfg.shadow_fading_db, 0.0):
+        raise ValueError(
+            "shadow_fading_db must be zero when shadow_fading_enabled is false"
+        )
     if cfg.noise_var <= 0.0:
         raise ValueError("noise_var must be positive")
     if cfg.reference_temperature_k <= 0.0 or cfg.boltzmann_j_per_k <= 0.0:
@@ -182,6 +310,24 @@ def validate_config(cfg: SimConfig) -> None:
         raise ValueError("physical link-budget values must be finite")
     if not 0.0 < cfg.pfa_per_cut < 1.0:
         raise ValueError("pfa_per_cut must lie strictly between zero and one")
+    if cfg.pfa_map_target is not None and not 0.0 < cfg.pfa_map_target < 1.0:
+        raise ValueError("pfa_map_target must lie strictly between zero and one")
+    if cfg.cfar_scale_override is not None and cfg.cfar_scale_override <= 0.0:
+        raise ValueError("cfar_scale_override must be positive")
+    if not math.isfinite(cfg.range_search_min_m) or cfg.range_search_min_m < 0.0:
+        raise ValueError("range_search_min_m must be finite and nonnegative")
+    if not math.isfinite(cfg.range_search_max_m):
+        raise ValueError("range_search_max_m must be finite")
+    if cfg.range_search_max_m <= cfg.range_search_min_m:
+        raise ValueError("range_search_max_m must exceed range_search_min_m")
+    safe_range_m = (
+        effective_cp_safe_range_m(cfg)
+        if cfg.signal_engine == "td_ofdm"
+        else cp_safe_range_m(cfg)
+    )
+    if cfg.range_search_max_m > safe_range_m + 1e-9:
+        qualifier = "effective CP-safe range" if cfg.signal_engine == "td_ofdm" else "CP-safe range"
+        raise ValueError(f"range_search_max_m must not exceed the {qualifier}")
     for value in (cfg.train_r, cfg.train_d, cfg.guard_r, cfg.guard_d):
         if value < 0:
             raise ValueError("CFAR training and guard sizes cannot be negative")
@@ -205,10 +351,21 @@ def validate_position_monte_carlo_config(mc_cfg: PositionMonteCarloConfig) -> No
         raise ValueError("n_trials must be an integer")
     if mc_cfg.n_trials < 1:
         raise ValueError("n_trials must be positive")
+    if mc_cfg.n_noise_only_trials is not None:
+        if not isinstance(mc_cfg.n_noise_only_trials, int) or isinstance(
+            mc_cfg.n_noise_only_trials, bool
+        ):
+            raise ValueError("n_noise_only_trials must be an integer when provided")
+        if mc_cfg.n_noise_only_trials < 1:
+            raise ValueError("n_noise_only_trials must be positive when provided")
     if not isinstance(mc_cfg.master_seed, int) or isinstance(mc_cfg.master_seed, bool):
         raise ValueError("master_seed must be a nonnegative integer")
     if mc_cfg.master_seed < 0:
         raise ValueError("master_seed must be a nonnegative integer")
+    if not isinstance(mc_cfg.waveform_seed, int) or isinstance(mc_cfg.waveform_seed, bool):
+        raise ValueError("waveform_seed must be a nonnegative integer")
+    if mc_cfg.waveform_seed < 0:
+        raise ValueError("waveform_seed must be a nonnegative integer")
     if not math.isfinite(mc_cfg.range_min_m) or mc_cfg.range_min_m <= 0.0:
         raise ValueError("range_min_m must be finite and positive")
     if not math.isfinite(mc_cfg.range_max_m):
@@ -219,18 +376,83 @@ def validate_position_monte_carlo_config(mc_cfg: PositionMonteCarloConfig) -> No
         raise ValueError("fixed_velocity_mps must be finite")
     if not math.isfinite(mc_cfg.fixed_rcs_dbsm):
         raise ValueError("fixed_rcs_dbsm must be finite")
+    if not math.isfinite(mc_cfg.fixed_target_phase_rad):
+        raise ValueError("fixed_target_phase_rad must be finite")
     if mc_cfg.beam_selection_mode != "uniform":
         raise ValueError("beam_selection_mode must be 'uniform'")
+
+
+def active_subcarrier_bins(cfg: SimConfig) -> np.ndarray:
+    """Return contiguous signed integer OFDM bins from ``-K/2`` to ``K/2-1``."""
+
+    return np.arange(-cfg.n_sc // 2, cfg.n_sc // 2, dtype=np.int64)
+
+
+def active_subcarrier_indices(cfg: SimConfig) -> np.ndarray:
+    """Return active signed bins mapped into natural ``n_ofdm_fft`` order."""
+
+    return np.mod(active_subcarrier_bins(cfg), cfg.n_ofdm_fft).astype(np.int64)
+
+
+def ofdm_sample_rate_hz(cfg: SimConfig) -> float:
+    """Return the time-domain OFDM complex sample rate in samples per second."""
+
+    return float(cfg.n_ofdm_fft * cfg.scs_hz)
+
+
+def cp_samples_for_sensing_symbol(beam: Beam, slow_index: int, cfg: SimConfig) -> int:
+    """Return NR-like long/short CP length for one of the two sensing symbols."""
+
+    if not 0 <= slow_index < cfg.n_slow:
+        raise IndexError("slow_index is outside the sensing CPI")
+    nr_symbol_index = beam.v_id + (7 if slow_index % 2 else 0)
+    return cfg.n_cp_long if nr_symbol_index % 7 == 0 else cfg.n_cp_short
+
+
+def cp_safe_range_m(cfg: SimConfig) -> float:
+    """Return the maximum two-way range protected by the shortest usable CP."""
+
+    usable_cp_samples = cfg.n_cp_short - cfg.cp_margin_samples
+    return cfg.c_mps * usable_cp_samples / (2.0 * ofdm_sample_rate_hz(cfg))
+
+
+def sfo_max_timing_drift_samples(cfg: SimConfig) -> float:
+    """Return worst residual sampling-clock drift over one sensing CPI."""
+
+    if not cfg.hardware.enabled or cfg.hardware.sfo_ppm == 0.0:
+        return 0.0
+    sample_rate_hz = ofdm_sample_rate_hz(cfg)
+    final_sample_time_s = (
+        (cfg.n_slow - 1) * cfg.pri_s
+        + (cfg.n_ofdm_fft - 1) / sample_rate_hz
+    )
+    return abs(cfg.hardware.sfo_ppm) * 1e-6 * sample_rate_hz * final_sample_time_s
+
+
+def effective_cp_safe_range_m(cfg: SimConfig) -> float:
+    """Return CP-safe range after reserving residual-SFO timing drift."""
+
+    usable_samples = (
+        cfg.n_cp_short
+        - cfg.cp_margin_samples
+        - sfo_max_timing_drift_samples(cfg)
+    )
+    return max(0.0, cfg.c_mps * usable_samples / (2.0 * ofdm_sample_rate_hz(cfg)))
+
+
+def range_search_mask(cfg: SimConfig, axes: dict[str, np.ndarray]) -> np.ndarray:
+    """Return the one-dimensional physical range ROI shared by CFAR and Pfa."""
+
+    ranges = np.asarray(axes["range_m"])
+    return (ranges >= cfg.range_search_min_m) & (ranges <= cfg.range_search_max_m)
 
 
 def derived_axes(cfg: SimConfig) -> dict[str, np.ndarray]:
     """Build all physical axes once so plots and estimators use identical grids."""
 
     wavelength_m = cfg.c_mps / cfg.fc_hz  # Carrier wavelength lambda=c/fc, metres.
-    # Baseband subcarrier frequency relative to carrier; half-bin symmetric for even n_sc.
-    f_sc_hz = (
-        np.arange(cfg.n_sc, dtype=np.float64) - (cfg.n_sc - 1) / 2.0
-    ) * cfg.scs_hz
+    # Integer FFT-bin frequencies shared by the FD oracle and TD OFDM mapper.
+    f_sc_hz = active_subcarrier_bins(cfg).astype(np.float64) * cfg.scs_hz
     # Relative time inside one beam CPI; absolute CPI start only updates target range.
     slow_time_s = np.arange(cfg.n_slow, dtype=np.float64) * cfg.pri_s
     # Monostatic range corresponding to delay n/(N_range_fft*Delta_f): R=c*tau/2.
