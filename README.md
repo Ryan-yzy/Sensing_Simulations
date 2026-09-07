@@ -9,6 +9,15 @@
 
 这两套实现共享许多物理概念，但配置、输出和校准口径不同。使用结果前应先确认自己运行的是哪一套入口、哪一个信道 profile，以及结果属于标准大尺度校准还是工程波形实验。
 
+代理执行与配置维护入口：
+
+- [AGENTS.md](AGENTS.md)：项目范围、长期约定和交付要求；
+- [ISAC 项目技能](.agents/skills/isac-simulation/SKILL.md)：仿真任务的触发、输入、执行及输出；
+- [workflow.md](workflow.md)：两套实现的路由、实验分支、验证和上下文传递；
+- [GPT-6 Astra 资产审计与变更清单](docs/agent-assets-audit-20260907.md)：官方依据、逐项修改及验证记录。
+
+项目技能采用官方发现路径 `.agents/skills/isac-simulation/SKILL.md`，可用 `$isac-simulation` 调用。支持项目技能发现的宿主可按描述选择它；其他执行环境可直接阅读上述文件。历史实施计划按需作为设计记录查阅。
+
 ## 1. 项目状态概览
 
 | 子项目 | 主要位置 | 当前定位 | 主要入口 |
@@ -61,7 +70,7 @@ Sensing_simulations/
 ├─ docs/
 │  ├─ source_analysis/               # 提案参数证据和限制说明
 │  ├─ recommendations/               # 单扇区跟踪基线设计建议
-│  └─ superpowers/plans/             # 版本化实施计划
+│  └─ superpowers/plans/             # 历史设计与实施记录
 └─ uav_simple_v1_fd_20260817/
    ├─ README.md                      # UAV-Simple-v7 详细说明
    ├─ TR38901_UAV_parameter_registry.md
@@ -405,7 +414,7 @@ docs/source_analysis/R4-2611910-settings.md
   -> tests/
 ```
 
-设计和实施历史位于 `docs/superpowers/plans/`，其中记录了频域单目标、多目标/物理 SNR、时域 OFDM/硬件非理想、双版本 UAV 信道等阶段的实施边界。
+设计和实施历史位于 `docs/superpowers/plans/` 和 `uav_simple_v1_fd_20260817/docs/plans/`，其中记录了频域单目标、多目标/物理 SNR、时域 OFDM/硬件非理想、双版本 UAV 信道等阶段的实施边界。当前执行流程以 [workflow.md](workflow.md) 为入口，历史复选框和命令不作为本轮待办。
 
 ## 12. 版本控制与仓库内容策略
 

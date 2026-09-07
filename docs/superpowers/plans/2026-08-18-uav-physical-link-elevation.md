@@ -1,6 +1,6 @@
 # UAV Physical Link Budget and Elevation Estimation Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> 历史设计记录：技术方案、验收示例及复选框反映当时状态。当前执行方法见 [workflow.md](../../../workflow.md)。
 
 **Goal:** Replace the default controlled-SNR echo amplitude with a 37 dBm physical monostatic radar link budget, expose five interpretable SNR/SINR/CFAR diagnostics, and estimate elevation from a vertical receive aperture.
 

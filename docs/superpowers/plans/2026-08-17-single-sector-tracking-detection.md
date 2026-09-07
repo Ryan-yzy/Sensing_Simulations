@@ -1,6 +1,6 @@
 # Single-Sector Tracking Detection Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> 历史设计记录：技术方案、验收示例及复选框反映当时状态。当前执行方法见 [workflow.md](../../../workflow.md)。
 
 **Goal:** Convert the existing multi-port noncoherent baseline into a single-site, single-sector, single-target tracking-stage OFDM detection baseline with fixed coherent beamforming and empirically measured map false alarms.
 
