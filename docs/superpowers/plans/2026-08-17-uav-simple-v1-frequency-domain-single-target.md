@@ -1,6 +1,6 @@
 # UAV-Simple-v1 Frequency-Domain Single-Target Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> 历史设计记录：技术方案、验收示例及复选框反映当时状态。当前执行方法见 [workflow.md](../../../workflow.md)。
 
 **Goal:** Build and execute a reproducible Python frequency-domain simulation for one UAV target, including independent eight-beam processing, 2-D CA-CFAR detection, and horizontal spatial-FFT angle estimation.
 

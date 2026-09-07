@@ -1,6 +1,6 @@
 # Repository README and GitHub Publish Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> 历史设计记录：技术方案、验收示例及复选框反映当时状态。当前执行方法见 [workflow.md](../../../workflow.md)。
 
 **Goal:** Replace the stale root README with an accurate repository guide, version all reproducible source/test/config/documentation content, and publish the complete reviewed tree to the existing GitHub branch.
 
@@ -128,54 +128,15 @@ Expected: the root CLI exposes `calibrate-reference`, `snapshot`, and `sweep`; t
 Run:
 
 ```powershell
-git add -A
 git status --short
 git diff --cached --check
 git diff --cached --stat
 ```
 
-Expected: all reproducible source, tests, configs, reference CSVs, README files, and plans are staged; `.vscode`, the root snapshot ZIP, ignored output arrays, standards sources, caches, and virtual environments are absent.
+Historical acceptance: the 2026-08-23 publication included reproducible project content and excluded generated/local artifacts. For current changes, stage only the files belonging to the current task; the commands above inspect an already prepared staging set.
 
-### Task 4: Commit and publish to GitHub
+### Historical publication scope
 
-**Files:**
-- Commit: all staged repository content
-- Remote branch: `origin/agent/single-sector-tracking-detection`
+The original task published the reviewed repository snapshot to the then-current `agent/single-sector-tracking-detection` branch. That branch name and the old publication checklist are historical context, not a reusable authorization or a current publishing destination.
 
-- [ ] **Step 1: Create one repository publication commit**
-
-Run:
-
-```powershell
-git commit -m "feat: publish UAV sensing simulation updates"
-```
-
-Expected: Git creates one commit containing the detailed README and the complete reviewed working tree.
-
-- [ ] **Step 2: Push the current branch to the configured GitHub origin**
-
-Run:
-
-```powershell
-git push origin agent/single-sector-tracking-detection
-```
-
-Expected: GitHub advances the remote branch to the new commit.
-
-- [ ] **Step 3: Verify local/remote commit equality and a clean versionable tree**
-
-Run:
-
-```powershell
-git rev-parse HEAD
-git ls-remote origin refs/heads/agent/single-sector-tracking-detection
-git status --short --branch
-```
-
-Expected: local HEAD equals the remote branch SHA; only ignored local artifacts remain outside Git and `git status` reports no versionable changes.
-
-## Self-review
-
-- Spec coverage: the plan covers the detailed repository README, complete source/test/config/doc inclusion, artifact and secret screening, both test suites, commit creation, GitHub push, and remote verification.
-- Placeholder scan: all README sections, ignore patterns, commands, branch names, remote names, expected CLI commands, and commit message are concrete.
-- Scope consistency: README examples use the packaged root CLI only after editable installation and use the standalone UAV entry point directly; publication verification targets the current GitHub branch rather than altering `main`.
+Current commit grouping, target selection, and publication verification are described in [workflow.md](../../../workflow.md). The source/test/config inclusion and generated-artifact exclusions above remain evidence of the original task's scope.

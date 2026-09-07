@@ -1,6 +1,6 @@
 # UAV CFO、采样频偏与相位噪声 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> 历史设计记录：技术方案、验收示例及复选框反映当时状态。当前执行方法见 [workflow.md](../../../workflow.md)。
 
 **Goal:** 在不破坏现有理想 FD/TD 仿真的前提下，加入可关闭的 CFO、残余采样频偏（SFO）和 Wiener 相位噪声，并同时支持单次诊断中间量输出与无中间量的统计仿真。
 
@@ -82,12 +82,6 @@ Run: `python -m pytest -q uav_simple_v1_fd_20260817/tests/test_hardware_impairme
 
 Expected: 配置测试 PASS。
 
-- [ ] **Step 5: 提交配置合同**
-
-```powershell
-git add uav_simple_v1_fd_20260817/uav_sensing_sim/config.py uav_simple_v1_fd_20260817/tests/test_hardware_impairments.py
-git commit -m "feat: define receiver hardware impairment contract"
-```
 
 ### Task 2: 硬件非理想数学原语
 
@@ -147,12 +141,6 @@ Run: `python -m pytest -q uav_simple_v1_fd_20260817/tests/test_hardware_impairme
 
 Expected: 全部 PASS。
 
-- [ ] **Step 5: 提交数学原语**
-
-```powershell
-git add uav_simple_v1_fd_20260817/uav_sensing_sim/impairments.py uav_simple_v1_fd_20260817/uav_sensing_sim/__init__.py uav_simple_v1_fd_20260817/tests/test_hardware_impairments.py
-git commit -m "feat: add CFO SFO and phase-noise primitives"
-```
 
 ### Task 3: TD 接收链逐采样硬件模型
 
@@ -199,12 +187,6 @@ Run: `python -m pytest -q uav_simple_v1_fd_20260817/tests/test_hardware_impairme
 
 Expected: 新旧测试全部 PASS，硬件关闭时旧结果不变。
 
-- [ ] **Step 5: 提交 TD 集成**
-
-```powershell
-git add uav_simple_v1_fd_20260817/uav_sensing_sim/time_channel.py uav_simple_v1_fd_20260817/tests/test_hardware_impairments.py
-git commit -m "feat: apply samplewise receiver impairments in TD engine"
-```
 
 ### Task 4: FD 快速近似与统一处理入口
 
@@ -244,12 +226,6 @@ Run: `python -m pytest -q uav_simple_v1_fd_20260817/tests/test_impairment_pipeli
 
 Expected: 全部 PASS；硬件关闭时冻结的 FD bin、角度和检测结果保持不变。
 
-- [ ] **Step 5: 提交统一入口**
-
-```powershell
-git add uav_simple_v1_fd_20260817/uav_sensing_sim/impairments.py uav_simple_v1_fd_20260817/uav_sensing_sim/simulation.py uav_simple_v1_fd_20260817/tests/test_impairment_pipeline_modes.py
-git commit -m "feat: add fast FD oscillator impairment approximation"
-```
 
 ### Task 5: 单次诊断输出与纯统计输出
 
@@ -300,12 +276,6 @@ Run: `python -m pytest -q uav_simple_v1_fd_20260817/tests/test_impairment_pipeli
 
 Expected: 全部 PASS。
 
-- [ ] **Step 5: 提交输出模式**
-
-```powershell
-git add uav_simple_v1_fd_20260817/uav_sensing_sim/plotting.py uav_simple_v1_fd_20260817/uav_sensing_sim/cli.py uav_simple_v1_fd_20260817/tests/test_impairment_pipeline_modes.py
-git commit -m "feat: add diagnostic and statistics-only output modes"
-```
 
 ### Task 6: Monte Carlo 独立硬件随机源
 
@@ -341,12 +311,6 @@ Run: `python -m pytest -q uav_simple_v1_fd_20260817/tests/test_position_monte_ca
 
 Expected: 全部 PASS，同一 master seed 逐行复现。
 
-- [ ] **Step 5: 提交统计随机源**
-
-```powershell
-git add uav_simple_v1_fd_20260817/uav_sensing_sim/monte_carlo.py uav_simple_v1_fd_20260817/tests/test_td_position_monte_carlo.py uav_simple_v1_fd_20260817/tests/test_impairment_pipeline_modes.py
-git commit -m "feat: make impairment Monte Carlo replayable"
-```
 
 ### Task 7: 文档与端到端验收
 
@@ -402,10 +366,6 @@ Run: `git diff --check`
 
 Expected: 无空白错误。
 
-```powershell
-git add uav_simple_v1_fd_20260817/README.md uav_simple_v1_fd_20260817/uav_sensing_sim/__init__.py docs/superpowers/plans/2026-08-23-uav-cfo-sfo-phase-noise-implementation-plan.md
-git commit -m "docs: explain receiver oscillator impairment modes"
-```
 
 ## 自审结论
 
